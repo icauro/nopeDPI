@@ -5,12 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IPV4_PACKET_MAX 65535
+// The largest packet WinDivert delivers, for IPv4 and IPv6.
+#define PACKET_MAX 65535
 #define TLS_RECORD_MAX (5 + 16384)
 
 typedef struct {
-    uint8_t first[IPV4_PACKET_MAX];
-    uint8_t second[IPV4_PACKET_MAX];
+    uint8_t first[PACKET_MAX];
+    uint8_t second[PACKET_MAX];
     size_t first_size;
     size_t second_size;
     char hostname[254];

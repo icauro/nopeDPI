@@ -2,6 +2,7 @@
 #include <windivert.h>
 
 #include "bytes.h"
+#include "divert.h"
 #include "filter.h"
 #include "hostname.h"
 #include "packet.h"
@@ -65,6 +66,22 @@ static size_t make_hello(uint8_t *packet, const char *hostname)
     return make_padded_hello(packet, hostname, 0);
 }
 
+// Rewrites an IPv4 packet as IPv6 (2001:db8::1 -> 2001:db8::2) with the same
+// upper-layer bytes. Returns the new size.
+static size_t to_ipv6(uint8_t *packet, size_t size)
+{
+    uint8_t ipv6[2048] = {0x60};
+    const uint8_t protocol = packet[9];
+    write_u16(ipv6 + 4, size - 20);
+    ipv6[6] = protocol;
+    ipv6[7] = 64;
+    ipv6[8] = 0x20, ipv6[9] = 0x01, ipv6[10] = 0x0d, ipv6[11] = 0xb8, ipv6[23] = 1;
+    ipv6[24] = 0x20, ipv6[25] = 0x01, ipv6[26] = 0x0d, ipv6[27] = 0xb8, ipv6[39] = 2;
+    memcpy(ipv6 + 40, packet + 20, size - 20);
+    memcpy(packet, ipv6, size + 20);
+    return size + 20;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
@@ -117,6 +134,20 @@ int main(int argc, char **argv)
         write_u16(datagram + 22, 443);
         address.Outbound = 0;
         CHECK(!WinDivertHelperEvalFilter(quic_filter, datagram, sizeof datagram, &address));
+
+        // IPv6: the same filters match.
+        address.IPv6 = 1;
+        address.Outbound = 1;
+        UINT hello_size = (UINT)to_ipv6(packet, make_hello(packet, "discord.com"));
+        CHECK(WinDivertHelperEvalFilter(outbound_filter, packet, hello_size, &address));
+        CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, hello_size, &address));
+        uint8_t datagram6[48];
+        memcpy(packet, datagram, sizeof datagram);
+        CHECK(to_ipv6(packet, sizeof datagram) == sizeof datagram6);
+        memcpy(datagram6, packet, sizeof datagram6);
+        CHECK(WinDivertHelperEvalFilter(quic_filter, datagram6, sizeof datagram6, &address));
+        address.Outbound = 0;
+        CHECK(!WinDivertHelperEvalFilter(quic_filter, datagram6, sizeof datagram6, &address));
         return 0;
     }
 
@@ -138,6 +169,28 @@ int main(int argc, char **argv)
                  split.first_size - HEADER_SIZE) == 0);
     CHECK(memcmp(split.second + HEADER_SIZE, packet + split.first_size,
                  split.second_size - HEADER_SIZE) == 0);
+
+    // IPv6: a 40-byte header, payload length at offset 4, no extension headers.
+    const size_t size4 = size;
+    size = to_ipv6(packet, size);
+    CHECK(split_hello(packet, size, false, &split));
+    CHECK(strcmp(split.hostname, host) == 0);
+    CHECK(split.first_size + split.second_size == size + HEADER_SIZE + 20);
+    CHECK(read_u16(split.first + 4) == split.first_size - 40);
+    CHECK(read_u16(split.second + 4) == split.second_size - 40);
+    CHECK(split.first[53] == 0x10 && split.second[53] == 0x18);
+    CHECK(memcmp(split.first + 44, packet + 44, 4) == 0);
+    CHECK(read_u16(split.second + 46) == split.first_size - HEADER_SIZE - 20 - 1);
+    TcpPacket tcp;
+    CHECK(parse_tcp(packet, size, &tcp) && tcp.ipv6 &&
+          tcp.destination_port == WinDivertHelperHtons(443));
+    char text[46];
+    format_address(true, tcp.destination, text);
+    CHECK(strcmp(text, "2001:db8::2") == 0);
+    packet[6] = 0; // Hop-by-hop extension header: not handled.
+    CHECK(!split_hello(packet, size, false, &split));
+    size = make_hello(packet, host);
+    CHECK(size == size4);
 
     // Browsers send ClientHellos larger than one packet. A packet that ends
     // after the hostname still splits; one that cuts the hostname does not.

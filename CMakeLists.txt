@@ -51,7 +51,7 @@ target_link_libraries(nopeDPI-proxy PRIVATE nopedpi_common ws2_32 winhttp)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(nopeDPI_packet_test tests/packet_test.c)
+    add_executable(nopeDPI_packet_test tests/packet_test.c src/divert.c)
     target_link_libraries(nopeDPI_packet_test PRIVATE nopedpi_common WinDivert)
     # The test loads WinDivert.dll, which the nopeDPI build copies beside it.
     add_dependencies(nopeDPI_packet_test nopeDPI)

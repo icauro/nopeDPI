@@ -44,9 +44,11 @@ static bool send_packet(HANDLE handle, uint8_t *packet, size_t size, WINDIVERT_A
 static void log_handshake(const Owner *owner, bool ready, const PacketSplit *split,
                           bool sent_split)
 {
-    printf("%s (PID %" PRIu32 ") -> %s:443%s%s [%s]\n",
+    // IPv6 addresses go in brackets so the port stays readable.
+    printf("%s (PID %" PRIu32 ") -> %s%s%s:443%s%s [%s]\n",
            owner->exe[0] ? owner->exe : "unknown process", owner->pid,
-           owner->destination[0] ? owner->destination : "unknown",
+           owner->ipv6 ? "[" : "", owner->destination[0] ? owner->destination : "unknown",
+           owner->ipv6 ? "]" : "",
            ready ? " " : "", ready ? split->hostname : "",
            sent_split ? "split" : "forwarded unchanged");
     fflush(stdout);
@@ -85,7 +87,7 @@ static int capture_packets(Options options)
            options.all_hosts ? "every hostname" : "Discord hostnames and Discord.exe",
            options.block_quic ? " and blocking QUIC" : "");
     fflush(stdout);
-    uint8_t packet[IPV4_PACKET_MAX];
+    uint8_t packet[PACKET_MAX];
     PacketSplit split = {0};
     unsigned long long split_count = 0;
     int result = 0;

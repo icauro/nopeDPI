@@ -71,13 +71,15 @@ for 30 seconds after nopeDPI tracks a handshake. Windows delivers the
 original packets normally. The counts are diagnostic. A reset alone cannot
 tell you whether Discord or an intermediate device sent it.
 
-nopeDPI handles outbound IPv4 TCP connections on port 443 when the first
-packet of the TLS ClientHello carries the whole hostname. Current browsers
+nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443 when
+the first packet of the TLS ClientHello carries the whole hostname. Current browsers
 send ClientHellos larger than one packet; those split too when the hostname
 falls in the first packet, and the rest of the ClientHello follows
 unchanged. When the hostname lands in a later packet, the handshake is
-forwarded unchanged. DNS still uses Windows settings. IPv6, UDP voice, and
-encrypted ClientHello are outside this version.
+forwarded unchanged. IPv6 packets with extension headers are also
+forwarded unchanged. DNS still uses Windows settings. UDP voice and
+encrypted ClientHello are outside this version, and the proxy below
+connects over IPv4 only.
 
 ## Try the Discord HTTPS proxy
 

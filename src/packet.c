@@ -145,20 +145,30 @@ bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit 
 {
     enum {
         IPV4_HEADER_SIZE = 20,
+        IPV6_HEADER_SIZE = 40,
         TCP_HEADER_MIN = 20,
         TCP_ACK = 0x10,
         TCP_PSH = 0x08
     };
-    // Handle only IPv4 without options or fragmentation, with DF set.
-    if (size < IPV4_HEADER_SIZE + TCP_HEADER_MIN || size > IPV4_PACKET_MAX ||
-        packet[0] != 0x45 || read_u16(packet + 2) != size ||
-        read_u16(packet + 6) != 0x4000 || packet[9] != 6) {
+    // Handle IPv4 without options or fragmentation, with DF set, and IPv6
+    // with TCP directly after the fixed header (no extension headers).
+    size_t ip_size;
+    if (size >= IPV4_HEADER_SIZE + TCP_HEADER_MIN && packet[0] == 0x45 &&
+        read_u16(packet + 2) == size && read_u16(packet + 6) == 0x4000 && packet[9] == 6) {
+        ip_size = IPV4_HEADER_SIZE;
+    } else if (size >= IPV6_HEADER_SIZE + TCP_HEADER_MIN && packet[0] >> 4 == 6 &&
+               read_u16(packet + 4) == size - IPV6_HEADER_SIZE && packet[6] == 6) {
+        ip_size = IPV6_HEADER_SIZE;
+    } else {
+        return false;
+    }
+    if (size > PACKET_MAX) {
         return false;
     }
 
-    const uint8_t *tcp = packet + IPV4_HEADER_SIZE;
+    const uint8_t *tcp = packet + ip_size;
     const size_t tcp_size = (size_t)(tcp[12] >> 4) * 4;
-    const size_t header_size = IPV4_HEADER_SIZE + tcp_size;
+    const size_t header_size = ip_size + tcp_size;
     if (tcp_size < TCP_HEADER_MIN || header_size >= size ||
         read_u16(tcp + 2) != 443 ||
         (tcp[13] & (uint8_t)~TCP_PSH) != TCP_ACK) {
@@ -180,14 +190,20 @@ bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit 
     memcpy(split->second, packet, header_size);
     memcpy(split->second + header_size, boundary, size - split->first_size);
 
-    write_u16(split->first + 2, split->first_size);
-    write_u16(split->second + 2, split->second_size);
-    split->first[IPV4_HEADER_SIZE + 13] &= (uint8_t)~TCP_PSH;
+    // IPv4 stores the whole packet size; IPv6 stores the size after its header.
+    if (ip_size == IPV4_HEADER_SIZE) {
+        write_u16(split->first + 2, split->first_size);
+        write_u16(split->second + 2, split->second_size);
+    } else {
+        write_u16(split->first + 4, split->first_size - ip_size);
+        write_u16(split->second + 4, split->second_size - ip_size);
+    }
+    split->first[ip_size + 13] &= (uint8_t)~TCP_PSH;
 
     const uint8_t *sequence = tcp + 4;
     const uint32_t original = (uint32_t)read_u16(sequence) << 16 | read_u16(sequence + 2);
     const uint32_t next = original + (uint32_t)(split->first_size - header_size);
-    uint8_t *second_sequence = split->second + IPV4_HEADER_SIZE + 4;
+    uint8_t *second_sequence = split->second + ip_size + 4;
     write_u16(second_sequence, next >> 16);
     write_u16(second_sequence + 2, next);
     return true;
