@@ -1,0 +1,8 @@
+# Entirely disposable output, including child workspaces
+**/.artifacts/
+**/.builds/
+
+# Local Python and editor state
+**/__pycache__/
+*.py[cod]
+.vscode/settings.json
