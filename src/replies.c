@@ -1,8 +1,6 @@
-#include <windows.h>
-#include <windivert.h>
-
 #include <stdio.h>
 
+#include "divert.h"
 #include "filter.h"
 #include "packet.h"
 #include "replies.h"
@@ -19,8 +17,8 @@ typedef struct {
 typedef struct {
     Connection connection;
     ULONGLONG expires;
-    BOOL saw_hello;
-    BOOL saw_reset;
+    bool saw_hello;
+    bool saw_reset;
 } Watch;
 
 static HANDLE receiver;
@@ -30,7 +28,7 @@ static Watch watches[MAX_WATCHES];
 static unsigned long long server_hellos;
 static unsigned long long resets;
 
-static BOOL same_connection(Connection a, Connection b)
+static bool same_connection(Connection a, Connection b)
 {
     return a.client_ip == b.client_ip && a.server_ip == b.server_ip &&
            a.client_port == b.client_port && a.server_port == b.server_port;
@@ -40,9 +38,7 @@ void watch_discord_reply(const uint8_t *packet, size_t size)
 {
     PWINDIVERT_IPHDR ip;
     PWINDIVERT_TCPHDR tcp;
-    if (!WinDivertHelperParsePacket(packet, (UINT)size, &ip, NULL, NULL, NULL,
-                                   NULL, &tcp, NULL, NULL, NULL, NULL, NULL) ||
-        !ip || !tcp) {
+    if (!parse_tcp(packet, size, &ip, &tcp)) {
         return;
     }
     const Connection connection = {ip->SrcAddr, ip->DstAddr, tcp->SrcPort, tcp->DstPort};
@@ -61,7 +57,7 @@ void watch_discord_reply(const uint8_t *packet, size_t size)
             oldest = watch;
         }
     }
-    *oldest = (Watch){connection, now + WATCH_TIME_MS, FALSE, FALSE};
+    *oldest = (Watch){connection, now + WATCH_TIME_MS, false, false};
     ReleaseSRWLockExclusive(&watches_lock);
 }
 
@@ -73,9 +69,7 @@ static DWORD WINAPI receive_replies(void *context)
     while (WinDivertRecv(handle, packet, sizeof packet, &size, NULL)) {
         PWINDIVERT_IPHDR ip;
         PWINDIVERT_TCPHDR tcp;
-        if (!WinDivertHelperParsePacket(packet, size, &ip, NULL, NULL, NULL,
-                                       NULL, &tcp, NULL, NULL, NULL, NULL, NULL) ||
-            !ip || !tcp) {
+        if (!parse_tcp(packet, size, &ip, &tcp)) {
             continue;
         }
         const Connection connection = {ip->DstAddr, ip->SrcAddr, tcp->DstPort, tcp->SrcPort};
@@ -89,10 +83,10 @@ static DWORD WINAPI receive_replies(void *context)
             }
             if (tcp->Rst && !watch->saw_reset) {
                 ++resets;
-                watch->saw_reset = TRUE;
+                watch->saw_reset = true;
             } else if (!tcp->Rst && !watch->saw_hello) {
                 ++server_hellos;
-                watch->saw_hello = TRUE;
+                watch->saw_hello = true;
             }
             break;
         }
@@ -104,14 +98,9 @@ static DWORD WINAPI receive_replies(void *context)
 int start_reply_capture(void)
 {
     // Clone replies for observation. The original packets go to Windows.
-    receiver = WinDivertOpen(inbound_filter, WINDIVERT_LAYER_NETWORK, 0,
-                             WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+    receiver = open_divert(inbound_filter, WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+                           "inbound capture");
     if (receiver == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        fprintf(stderr, "Opening inbound capture failed (Windows error %lu).\n", error);
-        if (error == ERROR_ACCESS_DENIED) {
-            fputs("Run from an elevated terminal.\n", stderr);
-        }
         return 1;
     }
     worker = CreateThread(NULL, 0, receive_replies, receiver, 0, NULL);

@@ -3,43 +3,47 @@
 #include <windows.h>
 
 #include <process.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "bytes.h"
+#include "console.h"
 #include "discord_dns.h"
 #include "discord_launcher.h"
+#include "hostname.h"
 #include "packet.h"
 
-enum { MAX_CLIENTS = 32, IO_TIMEOUT_MS = 5000 };
+enum { MAX_CLIENTS = 32, MAX_ADDRESSES = 8, IO_TIMEOUT_MS = 5000 };
 
 static volatile LONG clients;
 
-static BOOL send_all(SOCKET socket, const void *buffer, size_t size)
+static bool send_all(SOCKET socket, const void *buffer, size_t size)
 {
     const char *bytes = buffer;
     while (size) {
         const int sent = send(socket, bytes, (int)size, 0);
         if (sent <= 0) {
-            return FALSE;
+            return false;
         }
         bytes += sent;
         size -= (size_t)sent;
     }
-    return TRUE;
+    return true;
 }
 
-static BOOL receive_all(SOCKET socket, void *buffer, size_t size)
+static bool receive_all(SOCKET socket, void *buffer, size_t size)
 {
     char *bytes = buffer;
     while (size) {
         const int received = recv(socket, bytes, (int)size, 0);
         if (received <= 0) {
-            return FALSE;
+            return false;
         }
         bytes += received;
         size -= (size_t)received;
     }
-    return TRUE;
+    return true;
 }
 
 static void send_text(SOCKET socket, const char *text)
@@ -95,8 +99,8 @@ static SOCKET connect_address(uint32_t address)
 
 static SOCKET connect_discord(const char *hostname)
 {
-    uint32_t addresses[8];
-    const size_t count = resolve_discord_ipv4(hostname, addresses, 8);
+    uint32_t addresses[MAX_ADDRESSES];
+    const size_t count = resolve_discord_ipv4(hostname, addresses, MAX_ADDRESSES);
     for (size_t i = 0; i < count; ++i) {
         const SOCKET upstream = connect_address(addresses[i]);
         if (upstream != INVALID_SOCKET) {
@@ -109,7 +113,7 @@ static SOCKET connect_discord(const char *hostname)
 static void relay(SOCKET client, SOCKET upstream)
 {
     const SOCKET peers[] = {client, upstream};
-    BOOL open[] = {TRUE, TRUE};
+    bool open[] = {true, true};
     char buffer[16384];
     while (open[0] || open[1]) {
         fd_set readable;
@@ -133,7 +137,7 @@ static void relay(SOCKET client, SOCKET upstream)
             }
             if (!received) {
                 shutdown(peers[1 - i], SD_SEND);
-                open[i] = FALSE;
+                open[i] = false;
             } else if (!send_all(peers[1 - i], buffer, (size_t)received)) {
                 return;
             }
@@ -141,33 +145,33 @@ static void relay(SOCKET client, SOCKET upstream)
     }
 }
 
-static BOOL read_request(SOCKET client, char header[8192])
+static bool read_request(SOCKET client, char header[8192])
 {
     const ULONGLONG deadline = GetTickCount64() + IO_TIMEOUT_MS;
     for (size_t i = 0; i < 8191 && GetTickCount64() < deadline; ++i) {
         if (recv(client, header + i, 1, 0) != 1 || !header[i]) {
-            return FALSE;
+            return false;
         }
         if (i >= 3 && memcmp(header + i - 3, "\r\n\r\n", 4) == 0) {
             header[i + 1] = '\0';
             char *line_end = strchr(header, '\r');
             *line_end = '\0';
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
-static BOOL forward_hello(SOCKET client, SOCKET upstream, const char *hostname)
+static bool forward_hello(SOCKET client, SOCKET upstream, const char *hostname)
 {
     uint8_t record[TLS_RECORD_MAX];
     uint8_t output[TLS_RECORD_MAX + 5];
     if (!receive_all(client, record, 5) || record[0] != 22) {
-        return FALSE;
+        return false;
     }
-    const size_t payload_size = (size_t)record[3] * 256 + record[4];
+    const size_t payload_size = read_u16(record + 3);
     if (payload_size > sizeof record - 5 || !receive_all(client, record + 5, payload_size)) {
-        return FALSE;
+        return false;
     }
     const size_t split_size = split_tls_record(record, payload_size + 5, hostname,
                                               output, sizeof output);
@@ -193,12 +197,11 @@ static void handle_client(SOCKET client)
     }
     *version = '\0';
     char *port = strrchr(hostname, ':');
-    if (!port || strcmp(port, ":443") != 0) {
-        send_text(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-        return;
+    const bool https_port = port && strcmp(port, ":443") == 0;
+    if (https_port) {
+        *port = '\0';
     }
-    *port = '\0';
-    if (!is_discord_hostname(hostname)) {
+    if (!https_port || !is_discord_hostname(hostname)) {
         send_text(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
         return;
     }
@@ -230,7 +233,7 @@ static unsigned __stdcall serve_client(void *context)
     return 0;
 }
 
-static int serve(BOOL launch_discord)
+static int serve(bool launch_discord)
 {
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET) {
@@ -287,8 +290,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "--resolve") == 0) {
-        uint32_t addresses[8];
-        const size_t count = resolve_discord_ipv4(argv[2], addresses, 8);
+        uint32_t addresses[MAX_ADDRESSES];
+        const size_t count = resolve_discord_ipv4(argv[2], addresses, MAX_ADDRESSES);
         if (!count) {
             fputs("Encrypted DNS did not return a supported Discord IPv4 address.\n", stderr);
             return 1;
@@ -301,7 +304,7 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    const BOOL proxy_only = argc == 2 && strcmp(argv[1], "--proxy-only") == 0;
+    const bool proxy_only = argc == 2 && strcmp(argv[1], "--proxy-only") == 0;
     if (argc != 1 && !proxy_only) {
         fputs("Use nopeDPI-proxy --help for usage.\n", stderr);
         return 2;
@@ -315,12 +318,8 @@ int main(int argc, char **argv)
     }
     const int result = serve(!proxy_only);
     WSACleanup();
-    DWORD attached_process;
-    DWORD input_mode;
-    if (result && argc == 1 && GetConsoleProcessList(&attached_process, 1) == 1 &&
-        GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &input_mode)) {
-        fputs("Press Enter to close.\n", stderr);
-        (void)getchar();
+    if (result && argc == 1) {
+        pause_if_own_console();
     }
     return result;
 }

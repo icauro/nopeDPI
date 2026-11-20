@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -8,26 +9,26 @@
 
 enum { PATH_CAPACITY = 1024, COMMAND_CAPACITY = PATH_CAPACITY + 128 };
 
-static BOOL find_discord(wchar_t folder[PATH_CAPACITY], wchar_t path[PATH_CAPACITY])
+static bool find_discord(wchar_t folder[PATH_CAPACITY], wchar_t path[PATH_CAPACITY])
 {
     wchar_t app_data[PATH_CAPACITY];
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", app_data, PATH_CAPACITY);
     if (!length || length >= PATH_CAPACITY || !*app_data) {
-        return FALSE;
+        return false;
     }
 
     wchar_t pattern[PATH_CAPACITY];
     if (swprintf(pattern, PATH_CAPACITY, L"%ls\\Discord\\app-*", app_data) < 0) {
-        return FALSE;
+        return false;
     }
     WIN32_FIND_DATAW entry;
     HANDLE search = FindFirstFileW(pattern, &entry);
     if (search == INVALID_HANDLE_VALUE) {
-        return FALSE;
+        return false;
     }
 
     FILETIME newest = {0};
-    BOOL found = FALSE;
+    bool found = false;
     do {
         if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
             (found && CompareFileTime(&entry.ftLastWriteTime, &newest) <= 0)) {
@@ -44,7 +45,7 @@ static BOOL find_discord(wchar_t folder[PATH_CAPACITY], wchar_t path[PATH_CAPACI
         }
         wcscpy_s(path, PATH_CAPACITY, candidate);
         newest = entry.ftLastWriteTime;
-        found = TRUE;
+        found = true;
     } while (FindNextFileW(search, &entry));
     FindClose(search);
     if (found) {

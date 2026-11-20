@@ -1,12 +1,12 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
-#include <windivert.h>
 
 #include <stdlib.h>
 #include <wchar.h>
 
 #include "discord_process.h"
+#include "divert.h"
 
 static DWORD tcp_owner(const WINDIVERT_IPHDR *ip, const WINDIVERT_TCPHDR *tcp)
 {
@@ -43,11 +43,11 @@ static DWORD tcp_owner(const WINDIVERT_IPHDR *ip, const WINDIVERT_TCPHDR *tcp)
     return pid;
 }
 
-static BOOL is_discord_process(DWORD pid)
+static bool is_discord_process(DWORD pid)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) {
-        return FALSE;
+        return false;
     }
 
     wchar_t path[1024];
@@ -55,18 +55,18 @@ static BOOL is_discord_process(DWORD pid)
     const BOOL queried = QueryFullProcessImageNameW(process, 0, path, &length);
     CloseHandle(process);
     if (!queried) {
-        return FALSE;
+        return false;
     }
 
     // Stable Discord uses Discord\app-<version>\Discord.exe.
     wchar_t *exe = wcsrchr(path, L'\\');
     if (!exe || _wcsicmp(exe + 1, L"Discord.exe") != 0) {
-        return FALSE;
+        return false;
     }
     *exe = L'\0';
     wchar_t *version = wcsrchr(path, L'\\');
     if (!version || _wcsnicmp(version + 1, L"app-", 4) != 0 || !version[5]) {
-        return FALSE;
+        return false;
     }
     *version = L'\0';
     const wchar_t *directory = wcsrchr(path, L'\\');
@@ -77,9 +77,7 @@ uint32_t find_discord_owner(const uint8_t *packet, size_t size, char destination
 {
     PWINDIVERT_IPHDR ip;
     PWINDIVERT_TCPHDR tcp;
-    if (!WinDivertHelperParsePacket(packet, (UINT)size, &ip, NULL, NULL, NULL,
-                                   NULL, &tcp, NULL, NULL, NULL, NULL, NULL) ||
-        !ip || !tcp) {
+    if (!parse_tcp(packet, size, &ip, &tcp)) {
         return 0;
     }
 

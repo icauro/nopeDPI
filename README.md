@@ -7,24 +7,35 @@ VPN, server, or account and needs administrator rights to open WinDivert.
 
 ## Build
 
-Install Visual Studio 2022 with the Desktop development with C++ workload
-and a Windows SDK, plus CMake 3.21 or later. Download the x64-capable
+nopeDPI builds only with clang. Install [LLVM](https://github.com/llvm/llvm-project/releases)
+in its default folder, `C:\Program Files\LLVM`, plus CMake 3.21 or later and
+Ninja. Clang uses the C runtime and Windows SDK libraries from Visual Studio
+2022 or its Build Tools, so install the Desktop development with C++ workload
+too. Download the x64-capable
 [WinDivert 2.2.2-A release](https://github.com/basil00/WinDivert/releases/tag/v2.2.2)
-and extract it to `.builds/dependencies/`.
+and extract it to `.builds/dependencies/`. To use another folder, add
+`-DWINDIVERT_ROOT=<folder>` to the first command.
 
 ```powershell
-cmake -S . -B .builds/msvc -G "Visual Studio 17 2022" -A x64 "-DWINDIVERT_ROOT=$PWD/.builds/dependencies/WinDivert-2.2.2-A"
-cmake --build .builds/msvc --config Release
-ctest --test-dir .builds/msvc -C Release --output-on-failure
+cmake --preset clang
 ```
 
-The build places WinDivert's DLL and signed driver beside the executable.
+```powershell
+cmake --build --preset clang
+```
+
+```powershell
+ctest --preset clang
+```
+
+The build output goes to `.builds/clang/`. It places WinDivert's DLL and
+signed driver beside the executable.
 WinDivert is a separate dependency. See its
 [upstream license](https://github.com/basil00/WinDivert/blob/v2.2.2/LICENSE).
 
 ## Run
 
-Open `.builds/msvc/Release/` in File Explorer and double-click
+Open `.builds/clang/` in File Explorer and double-click
 `nopeDPI.exe`. Accept the Windows UAC prompt to start filtering. Keep
 `WinDivert.dll` and `WinDivert64.sys` next to the executable.
 Only one copy can capture traffic in a Windows session.
@@ -32,7 +43,7 @@ Only one copy can capture traffic in a Windows session.
 You can also run it from an elevated terminal.
 
 ```powershell
-.\.builds\msvc\Release\nopeDPI.exe run
+.\.builds\clang\nopeDPI.exe run
 ```
 
 Open Discord and try a fresh connection. An unauthenticated browser check

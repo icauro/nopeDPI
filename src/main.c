@@ -1,11 +1,10 @@
-#include <windows.h>
-#include <windivert.h>
-
-#include <stdio.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
+#include "console.h"
 #include "discord_process.h"
+#include "divert.h"
 #include "filter.h"
 #include "packet.h"
 #include "replies.h"
@@ -31,7 +30,7 @@ static BOOL WINAPI stop_capture(DWORD event)
     return stopped;
 }
 
-static BOOL send_packet(HANDLE handle, uint8_t *packet, size_t size, WINDIVERT_ADDRESS address)
+static bool send_packet(HANDLE handle, uint8_t *packet, size_t size, WINDIVERT_ADDRESS address)
 {
     return WinDivertHelperCalcChecksums(packet, (UINT)size, &address, 0) &&
            WinDivertSend(handle, packet, (UINT)size, NULL, &address);
@@ -42,13 +41,8 @@ static int capture_packets(void)
     if (start_reply_capture()) {
         return 1;
     }
-    divert = WinDivertOpen(outbound_filter, WINDIVERT_LAYER_NETWORK, 0, 0);
+    divert = open_divert(outbound_filter, 0, "outbound capture");
     if (divert == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        fprintf(stderr, "WinDivertOpen failed (Windows error %lu).\n", error);
-        if (error == ERROR_ACCESS_DENIED) {
-            fputs("Run from an elevated terminal.\n", stderr);
-        }
         stop_reply_capture();
         return 1;
     }
@@ -88,7 +82,7 @@ static int capture_packets(void)
         if (ready || owner) {
             watch_discord_reply(packet, size);
         }
-        const BOOL sent_split = ready &&
+        const bool sent_split = ready &&
             send_packet(divert, split.first, split.first_size, address) &&
             send_packet(divert, split.second, split.second_size, address);
         if (sent_split) {
@@ -150,36 +144,16 @@ int main(int argc, char **argv)
 {
     if (argc == 1) {
         const int result = run();
-        DWORD attached_process;
-        DWORD input_mode;
-        if (GetConsoleProcessList(&attached_process, 1) == 1 &&
-            GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &input_mode)) {
-            fflush(stdout);
-            fputs("Press Enter to close.\n", stderr);
-            (void)getchar();
-        }
+        pause_if_own_console();
         return result;
-    }
-    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Usage: nopeDPI [run]\n       nopeDPI --check-filter\n       nopeDPI --help");
-        return 0;
-    }
-    if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
-        const char *error = NULL;
-        if (!WinDivertHelperCompileFilter(outbound_filter, WINDIVERT_LAYER_NETWORK,
-                                          NULL, 0, &error, NULL) ||
-            !WinDivertHelperCompileFilter(inbound_filter, WINDIVERT_LAYER_NETWORK,
-                                          NULL, 0, &error, NULL)) {
-            fprintf(stderr, "Invalid WinDivert filter: %s\n", error ? error : "unknown error");
-            return 1;
-        }
-        puts("WinDivert filters compiled successfully.");
-        return 0;
     }
     if (argc == 2 && strcmp(argv[1], "run") == 0) {
         return run();
     }
-
+    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+        puts("Usage: nopeDPI [run]\n       nopeDPI --help");
+        return 0;
+    }
     fputs("Use nopeDPI --help for usage.\n", stderr);
     return 2;
 }

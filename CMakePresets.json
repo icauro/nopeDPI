@@ -1,0 +1,33 @@
+{
+    "version": 3,
+    "configurePresets": [
+        {
+            "name": "clang",
+            "displayName": "clang, Ninja, Release",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/.builds/clang",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_C_COMPILER": "clang"
+            },
+            "environment": {
+                "PATH": "$env{ProgramFiles}\\LLVM\\bin;$penv{PATH}"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "clang",
+            "configurePreset": "clang"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "clang",
+            "configurePreset": "clang",
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

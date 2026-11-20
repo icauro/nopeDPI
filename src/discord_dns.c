@@ -1,15 +1,12 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <stdbool.h>
 #include <string.h>
 
+#include "bytes.h"
 #include "discord_dns.h"
-#include "packet.h"
-
-static unsigned read_u16(const uint8_t *bytes)
-{
-    return (unsigned)bytes[0] << 8 | bytes[1];
-}
+#include "hostname.h"
 
 static size_t make_query(const char *hostname, uint8_t query[272])
 {
@@ -34,29 +31,29 @@ static size_t make_query(const char *hostname, uint8_t query[272])
     return size + sizeof question_end;
 }
 
-static BOOL skip_name(const uint8_t *message, size_t size, size_t *offset)
+static bool skip_name(const uint8_t *message, size_t size, size_t *offset)
 {
     while (*offset < size) {
         const size_t label = message[(*offset)++];
         if (!label) {
-            return TRUE;
+            return true;
         }
         if ((label & 0xc0) == 0xc0) {
             if (*offset >= size) {
-                return FALSE;
+                return false;
             }
             ++*offset;
-            return TRUE;
+            return true;
         }
         if (label > 63 || label > size - *offset) {
-            return FALSE;
+            return false;
         }
         *offset += label;
     }
-    return FALSE;
+    return false;
 }
 
-static BOOL public_address(const uint8_t *address)
+static bool public_address(const uint8_t *address)
 {
     const uint8_t a = address[0], b = address[1];
     return a != 0 && a != 10 && a != 127 && a < 224 &&
