@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-#include "discord_process.h"
+#include "owner.h"
 #include "divert.h"
 
 static DWORD tcp_owner(const WINDIVERT_IPHDR *ip, const WINDIVERT_TCPHDR *tcp)
@@ -43,22 +43,9 @@ static DWORD tcp_owner(const WINDIVERT_IPHDR *ip, const WINDIVERT_TCPHDR *tcp)
     return pid;
 }
 
-static bool is_discord_process(DWORD pid)
+// Stable Discord uses Discord\app-<version>\Discord.exe.
+static bool is_discord_path(wchar_t *path)
 {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) {
-        return false;
-    }
-
-    wchar_t path[1024];
-    DWORD length = sizeof path / sizeof path[0];
-    const BOOL queried = QueryFullProcessImageNameW(process, 0, path, &length);
-    CloseHandle(process);
-    if (!queried) {
-        return false;
-    }
-
-    // Stable Discord uses Discord\app-<version>\Discord.exe.
     wchar_t *exe = wcsrchr(path, L'\\');
     if (!exe || _wcsicmp(exe + 1, L"Discord.exe") != 0) {
         return false;
@@ -73,20 +60,43 @@ static bool is_discord_process(DWORD pid)
     return directory && _wcsicmp(directory + 1, L"Discord") == 0;
 }
 
-uint32_t find_discord_owner(const uint8_t *packet, size_t size, char destination[16])
+static void describe_process(Owner *owner)
 {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner->pid);
+    if (!process) {
+        return;
+    }
+    wchar_t path[1024];
+    DWORD length = sizeof path / sizeof path[0];
+    const BOOL queried = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!queried) {
+        return;
+    }
+
+    const wchar_t *exe = wcsrchr(path, L'\\');
+    if (!WideCharToMultiByte(CP_UTF8, 0, exe ? exe + 1 : path, -1,
+                             owner->exe, sizeof owner->exe, NULL, NULL)) {
+        owner->exe[0] = '\0';
+    }
+    owner->discord = is_discord_path(path);
+}
+
+Owner find_owner(const uint8_t *packet, size_t size)
+{
+    Owner owner = {0};
     PWINDIVERT_IPHDR ip;
     PWINDIVERT_TCPHDR tcp;
     if (!parse_tcp(packet, size, &ip, &tcp)) {
-        return 0;
+        return owner;
     }
-
-    const DWORD pid = tcp_owner(ip, tcp);
-    if (!pid || !is_discord_process(pid)) {
-        return 0;
+    if (!WinDivertHelperFormatIPv4Address(WinDivertHelperNtohl(ip->DstAddr),
+                                          owner.destination, sizeof owner.destination)) {
+        owner.destination[0] = '\0';
     }
-    if (!WinDivertHelperFormatIPv4Address(WinDivertHelperNtohl(ip->DstAddr), destination, 16)) {
-        destination[0] = '\0';
+    owner.pid = tcp_owner(ip, tcp);
+    if (owner.pid) {
+        describe_process(&owner);
     }
-    return pid;
+    return owner;
 }

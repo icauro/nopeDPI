@@ -16,9 +16,10 @@ typedef struct {
     char hostname[254];
 } PacketSplit;
 
-// Returns false for traffic outside the scope of the split strategy.
-bool split_discord_hello(const uint8_t *packet, size_t size, bool discord_owned,
-                         PacketSplit *split);
+// Splits a ClientHello packet in the middle of its SNI hostname. The rest
+// of the ClientHello may follow in later packets. Without any_host, only
+// Discord hostnames qualify. Returns false for traffic outside this scope.
+bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit *split);
 // Returns the size of the two records written to output, or zero.
 size_t split_tls_record(const uint8_t *record, size_t size, const char *hostname,
                         uint8_t *output, size_t capacity);

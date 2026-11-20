@@ -1,8 +1,8 @@
 # nopeDPI
 
-nopeDPI is a local anti-DPI tool for Windows 11 x64, written in C17. This
-MVP uses WinDivert to split eligible Discord TLS ClientHello packets into
-two TCP segments. The TLS bytes stay the same. It runs locally with no
+nopeDPI is a local anti-DPI tool for Windows 11 x64, written in C17. It
+uses WinDivert to split TLS ClientHello packets for Discord, in the app or
+a browser, or for every site with `--all`, into two TCP segments. The TLS bytes stay the same. It runs locally with no
 VPN, server, or account and needs administrator rights to open WinDivert.
 
 ## Build
@@ -46,25 +46,38 @@ You can also run it from an elevated terminal.
 .\.builds\clang\nopeDPI.exe run
 ```
 
-Open Discord and try a fresh connection. An unauthenticated browser check
-is to open `https://discord.com/api/v10/gateway`. The console shows the
-remote address for each detected handshake owned by the installed
-`Discord.exe` and whether the packet was split. Use Ctrl+C to stop and
-see how many eligible packets were split and how many tracked connections
-returned an inbound TLS ServerHello or TCP reset. Compare the same check
-with the tool stopped and running on the affected connection.
+Open Discord in the desktop app or a browser and try a fresh connection.
+An unauthenticated browser check is to open
+`https://discord.com/api/v10/gateway`. The console shows the process, remote
+address, and hostname for each handshake and whether it was split. Use
+Ctrl+C to stop and see how many handshakes were split and how many tracked
+connections returned an inbound TLS ServerHello or TCP reset. Compare the
+same check with the tool stopped and running on the affected connection.
+
+By default nopeDPI splits handshakes for Discord hostnames from any program,
+plus every handshake from the installed `Discord.exe`. To split the TLS
+hostname of every HTTPS connection, start it with `--all`.
+
+```powershell
+.\.builds\clang\nopeDPI.exe run --all
+```
+
+While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
+all programs. Browsers then fall back to HTTPS over TCP, where the split
+applies. Add `--allow-quic` to leave QUIC alone.
 
 Inbound capture is read-only. It matches replies by IP addresses and ports
 for 30 seconds after nopeDPI tracks a handshake. Windows delivers the
 original packets normally. The counts are diagnostic. A reset alone cannot
 tell you whether Discord or an intermediate device sent it.
 
-The MVP handles outbound IPv4 TCP connections on port 443 when a complete
-TLS ClientHello with a visible hostname fits in one packet. It matches
-connections owned by stable desktop Discord and keeps the Discord hostname
-rules for browser checks. The destination is scoped to the individual
-connection. DNS still uses Windows settings. IPv6, UDP voice, and encrypted
-ClientHello are outside this version.
+nopeDPI handles outbound IPv4 TCP connections on port 443 when the first
+packet of the TLS ClientHello carries the whole hostname. Current browsers
+send ClientHellos larger than one packet; those split too when the hostname
+falls in the first packet, and the rest of the ClientHello follows
+unchanged. When the hostname lands in a later packet, the handshake is
+forwarded unchanged. DNS still uses Windows settings. IPv6, UDP voice, and
+encrypted ClientHello are outside this version.
 
 ## Try the Discord HTTPS proxy
 

@@ -18,11 +18,13 @@
 
 enum { HEADER_SIZE = 40 };
 
-static size_t make_hello(uint8_t *packet, const char *hostname)
+// A minimal IPv4 TCP packet carrying a TLS ClientHello with SNI. A nonzero
+// padding adds a padding extension of that many bytes before the SNI.
+static size_t make_padded_hello(uint8_t *packet, const char *hostname, size_t padding)
 {
-    // A minimal IPv4 TCP packet carrying a TLS ClientHello with SNI.
     const size_t length = strlen(hostname);
-    const size_t size = HEADER_SIZE + 61 + length;
+    const size_t extra = padding ? 4 + padding : 0;
+    const size_t size = HEADER_SIZE + 61 + extra + length;
     uint8_t *tls = packet + HEADER_SIZE;
     memset(packet, 0, size);
     packet[0] = 0x45;
@@ -46,12 +48,21 @@ static size_t make_hello(uint8_t *packet, const char *hostname)
     tls[46] = 0x13;
     tls[47] = 0x01;
     tls[48] = 1;
-    write_u16(tls + 50, length + 9);
-    write_u16(tls + 54, length + 5);
-    write_u16(tls + 56, length + 3);
-    write_u16(tls + 59, length);
-    memcpy(tls + 61, hostname, length);
+    write_u16(tls + 50, extra + length + 9);
+    if (padding) {
+        write_u16(tls + 52, 21);
+        write_u16(tls + 54, padding);
+    }
+    write_u16(tls + 54 + extra, length + 5);
+    write_u16(tls + 56 + extra, length + 3);
+    write_u16(tls + 59 + extra, length);
+    memcpy(tls + 61 + extra, hostname, length);
     return size;
+}
+
+static size_t make_hello(uint8_t *packet, const char *hostname)
+{
+    return make_padded_hello(packet, hostname, 0);
 }
 
 int main(int argc, char **argv)
@@ -61,6 +72,8 @@ int main(int argc, char **argv)
         if (!WinDivertHelperCompileFilter(outbound_filter, WINDIVERT_LAYER_NETWORK,
                                           NULL, 0, &error, NULL) ||
             !WinDivertHelperCompileFilter(inbound_filter, WINDIVERT_LAYER_NETWORK,
+                                          NULL, 0, &error, NULL) ||
+            !WinDivertHelperCompileFilter(quic_filter, WINDIVERT_LAYER_NETWORK,
                                           NULL, 0, &error, NULL)) {
             fprintf(stderr, "Invalid WinDivert filter: %s\n", error ? error : "unknown error");
             return 1;
@@ -69,7 +82,7 @@ int main(int argc, char **argv)
         WINDIVERT_ADDRESS address = {0};
         address.Layer = WINDIVERT_LAYER_NETWORK;
         address.Event = WINDIVERT_EVENT_NETWORK_PACKET;
-        uint8_t packet[256];
+        uint8_t packet[2048];
         UINT reply_size = (UINT)make_hello(packet, "discord.com");
         write_u16(packet + 20, 443);
         write_u16(packet + 22, 50000);
@@ -87,14 +100,31 @@ int main(int argc, char **argv)
         CHECK(WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
         write_u16(packet + 20, 80);
         CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
+
+        // QUIC: outbound UDP to port 443 only.
+        uint8_t datagram[28] = {0x45};
+        write_u16(datagram + 2, sizeof datagram);
+        datagram[8] = 64;
+        datagram[9] = 17;
+        datagram[12] = 192;
+        datagram[16] = 1;
+        write_u16(datagram + 22, 443);
+        write_u16(datagram + 24, 8);
+        address.Outbound = 1;
+        CHECK(WinDivertHelperEvalFilter(quic_filter, datagram, sizeof datagram, &address));
+        write_u16(datagram + 22, 53);
+        CHECK(!WinDivertHelperEvalFilter(quic_filter, datagram, sizeof datagram, &address));
+        write_u16(datagram + 22, 443);
+        address.Outbound = 0;
+        CHECK(!WinDivertHelperEvalFilter(quic_filter, datagram, sizeof datagram, &address));
         return 0;
     }
 
-    uint8_t packet[256];
+    uint8_t packet[2048];
     PacketSplit split;
     const char *host = "gateway.Discord.GG";
     size_t size = make_hello(packet, host);
-    CHECK(split_discord_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, false, &split));
     CHECK(strcmp(split.hostname, host) == 0);
     CHECK(split.first_size == HEADER_SIZE + 61 + strlen(host) / 2);
     CHECK(split.first_size + split.second_size == size + HEADER_SIZE);
@@ -109,24 +139,40 @@ int main(int argc, char **argv)
     CHECK(memcmp(split.second + HEADER_SIZE, packet + split.first_size,
                  split.second_size - HEADER_SIZE) == 0);
 
+    // Browsers send ClientHellos larger than one packet. A packet that ends
+    // after the hostname still splits; one that cuts the hostname does not.
+    const size_t name_end = HEADER_SIZE + 61 + strlen(host);
     for (size_t cut = HEADER_SIZE; cut < size; ++cut) {
         write_u16(packet + 2, cut);
-        CHECK(!split_discord_hello(packet, cut, false, &split));
+        CHECK(split_hello(packet, cut, false, &split) == (cut >= name_end));
     }
+    write_u16(packet + 2, name_end);
+    CHECK(split_hello(packet, name_end, false, &split));
+    CHECK(split.first_size + split.second_size == name_end + HEADER_SIZE);
+    CHECK(memcmp(split.second + HEADER_SIZE, packet + split.first_size,
+                 split.second_size - HEADER_SIZE) == 0);
+
+    // Hostname past the end of the first packet: forward unchanged.
+    size = make_padded_hello(packet, "discord.com", 1400);
+    CHECK(split_hello(packet, size, false, &split));
+    const size_t first_packet = HEADER_SIZE + 1400;
+    write_u16(packet + 2, first_packet);
+    CHECK(!split_hello(packet, first_packet, true, &split));
 
     size = make_hello(packet, "notdiscord.gg");
-    CHECK(!split_discord_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, true, &split));
     size = make_hello(packet, "discord.gg.example.org");
-    CHECK(!split_discord_hello(packet, size, false, &split));
-    CHECK(split_discord_hello(packet, size, true, &split));
+    CHECK(!split_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, true, &split));
     CHECK(strcmp(split.hostname, "discord.gg.example.org") == 0);
     packet[HEADER_SIZE + 61] = '\n';
-    CHECK(!split_discord_hello(packet, size, true, &split));
+    CHECK(!split_hello(packet, size, true, &split));
     size = make_hello(packet, "discord.com");
-    CHECK(split_discord_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, false, &split));
     const uint8_t *record = packet + HEADER_SIZE;
     const size_t record_size = size - HEADER_SIZE;
-    uint8_t records[256];
+    uint8_t records[2048];
     CHECK(split_tls_record(record, record_size, "DISCORD.COM", records, sizeof records) ==
           record_size + 5);
     const size_t first_payload = read_u16(records + 3);
@@ -145,9 +191,9 @@ int main(int argc, char **argv)
     CHECK(!is_discord_hostname("127.0.0.1"));
     CHECK(is_discord_hostname("updates.Discord.com"));
     packet[6] = 0;
-    CHECK(!split_discord_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, false, &split));
     packet[6] = 0x40;
     write_u16(packet + HEADER_SIZE + 59, 1000);
-    CHECK(!split_discord_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, false, &split));
     return 0;
 }

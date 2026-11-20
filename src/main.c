@@ -3,11 +3,16 @@
 #include <string.h>
 
 #include "console.h"
-#include "discord_process.h"
 #include "divert.h"
 #include "filter.h"
+#include "owner.h"
 #include "packet.h"
 #include "replies.h"
+
+typedef struct {
+    bool all_hosts;  // Split every TLS hostname, not only Discord domains.
+    bool block_quic; // Drop outbound UDP 443 so browsers fall back to TCP.
+} Options;
 
 static HANDLE divert;
 static SRWLOCK divert_lock = SRWLOCK_INIT;
@@ -36,24 +41,49 @@ static bool send_packet(HANDLE handle, uint8_t *packet, size_t size, WINDIVERT_A
            WinDivertSend(handle, packet, (UINT)size, NULL, &address);
 }
 
-static int capture_packets(void)
+static void log_handshake(const Owner *owner, bool ready, const PacketSplit *split,
+                          bool sent_split)
 {
+    printf("%s (PID %" PRIu32 ") -> %s:443%s%s [%s]\n",
+           owner->exe[0] ? owner->exe : "unknown process", owner->pid,
+           owner->destination[0] ? owner->destination : "unknown",
+           ready ? " " : "", ready ? split->hostname : "",
+           sent_split ? "split" : "forwarded unchanged");
+    fflush(stdout);
+}
+
+static int capture_packets(Options options)
+{
+    HANDLE quic = INVALID_HANDLE_VALUE;
+    if (options.block_quic) {
+        quic = open_divert(quic_filter, WINDIVERT_FLAG_DROP, "QUIC blocking");
+        if (quic == INVALID_HANDLE_VALUE) {
+            return 1;
+        }
+    }
     if (start_reply_capture()) {
+        if (quic != INVALID_HANDLE_VALUE) {
+            WinDivertClose(quic);
+        }
         return 1;
     }
     divert = open_divert(outbound_filter, 0, "outbound capture");
-    if (divert == INVALID_HANDLE_VALUE) {
+    if (divert == INVALID_HANDLE_VALUE || !SetConsoleCtrlHandler(stop_capture, TRUE)) {
+        if (divert != INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "Cannot install Ctrl+C handler (Windows error %lu).\n",
+                    GetLastError());
+            WinDivertClose(divert);
+        }
         stop_reply_capture();
-        return 1;
-    }
-    if (!SetConsoleCtrlHandler(stop_capture, TRUE)) {
-        fprintf(stderr, "Cannot install Ctrl+C handler (Windows error %lu).\n", GetLastError());
-        WinDivertClose(divert);
-        stop_reply_capture();
+        if (quic != INVALID_HANDLE_VALUE) {
+            WinDivertClose(quic);
+        }
         return 1;
     }
 
-    puts("Filtering outbound Discord handshakes and observing inbound replies. Press Ctrl+C to stop.");
+    printf("Splitting TLS handshakes for %s%s. Press Ctrl+C to stop.\n",
+           options.all_hosts ? "every hostname" : "Discord hostnames and Discord.exe",
+           options.block_quic ? " and blocking QUIC" : "");
     fflush(stdout);
     uint8_t packet[IPV4_PACKET_MAX];
     PacketSplit split = {0};
@@ -72,15 +102,14 @@ static int capture_packets(void)
             break;
         }
 
-        char destination[16] = {0};
-        uint32_t owner = 0;
+        Owner owner = {0};
         bool ready = false;
         if (!InterlockedCompareExchange(&draining, 0, 0)) {
-            owner = find_discord_owner(packet, size, destination);
-            ready = split_discord_hello(packet, size, owner != 0, &split);
+            owner = find_owner(packet, size);
+            ready = split_hello(packet, size, options.all_hosts || owner.discord, &split);
         }
-        if (ready || owner) {
-            watch_discord_reply(packet, size);
+        if (ready || owner.discord) {
+            watch_reply(packet, size);
         }
         const bool sent_split = ready &&
             send_packet(divert, split.first, split.first_size, address) &&
@@ -99,12 +128,8 @@ static int capture_packets(void)
             }
             continue;
         }
-        if (owner) {
-            printf("Discord.exe (PID %" PRIu32 ") -> %s:443%s%s [%s]\n",
-                   owner, destination[0] ? destination : "unknown",
-                   ready ? " " : "", ready ? split.hostname : "",
-                   sent_split ? "split" : "forwarded unchanged");
-            fflush(stdout);
+        if (ready || owner.discord) {
+            log_handshake(&owner, ready, &split, sent_split);
         }
     }
 
@@ -113,14 +138,17 @@ static int capture_packets(void)
     WinDivertClose(divert);
     divert = INVALID_HANDLE_VALUE;
     ReleaseSRWLockExclusive(&divert_lock);
-    printf("Discord handshakes split: %llu\n", split_count);
+    printf("TLS handshakes split: %llu\n", split_count);
     if (stop_reply_capture()) {
         result = 1;
+    }
+    if (quic != INVALID_HANDLE_VALUE) {
+        WinDivertClose(quic);
     }
     return result;
 }
 
-static int run(void)
+static int run(Options options)
 {
     HANDLE instance = CreateMutexW(NULL, FALSE, L"Local\\nopeDPI.PacketCapture");
     const DWORD error = GetLastError();
@@ -135,25 +163,37 @@ static int run(void)
         return 1;
     }
 
-    const int result = capture_packets();
+    const int result = capture_packets(options);
     CloseHandle(instance);
     return result;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc == 1) {
-        const int result = run();
-        pause_if_own_console();
-        return result;
-    }
-    if (argc == 2 && strcmp(argv[1], "run") == 0) {
-        return run();
-    }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Usage: nopeDPI [run]\n       nopeDPI --help");
+        puts("Usage: nopeDPI [run] [--all] [--allow-quic]\n"
+             "       nopeDPI --help\n"
+             "  --all          split every TLS hostname, not only Discord\n"
+             "  --allow-quic   keep QUIC (HTTP/3 over UDP 443) instead of blocking it");
         return 0;
     }
-    fputs("Use nopeDPI --help for usage.\n", stderr);
-    return 2;
+    Options options = {false, true};
+    for (int i = 1; i < argc; ++i) {
+        if (i == 1 && strcmp(argv[i], "run") == 0) {
+            continue;
+        }
+        if (strcmp(argv[i], "--all") == 0) {
+            options.all_hosts = true;
+        } else if (strcmp(argv[i], "--allow-quic") == 0) {
+            options.block_quic = false;
+        } else {
+            fputs("Use nopeDPI --help for usage.\n", stderr);
+            return 2;
+        }
+    }
+    const int result = run(options);
+    if (argc == 1) {
+        pause_if_own_console();
+    }
+    return result;
 }

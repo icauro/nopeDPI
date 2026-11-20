@@ -49,16 +49,35 @@ static Slice server_name(Slice extension)
     return name;
 }
 
-static Slice hello_name(Slice payload)
+// Takes up to size bytes. A shorter prefix is accepted only when truncated is
+// non-null, and then marks the rest as missing from this packet.
+static bool take_prefix(Slice *slice, size_t size, Slice *prefix, bool *truncated)
+{
+    if (size > slice->size) {
+        if (!truncated) {
+            return false;
+        }
+        *truncated = true;
+        size = slice->size;
+    }
+    *prefix = (Slice){take(slice, size), size};
+    return true;
+}
+
+// Finds the SNI hostname in a TLS ClientHello record. With allow_partial,
+// the record may continue in later TCP segments, as large post-quantum
+// ClientHellos from current browsers do, as long as the hostname is here.
+static Slice hello_name(Slice payload, bool allow_partial)
 {
     const uint8_t *record_header = take(&payload, 5);
     if (!record_header || record_header[0] != 22 || record_header[1] != 3) {
         return (Slice){0};
     }
 
-    const size_t record_size = read_u16(record_header + 3);
-    Slice record = {take(&payload, record_size), record_size};
-    if (!record.bytes) {
+    bool truncated = false;
+    Slice record;
+    if (!take_prefix(&payload, read_u16(record_header + 3), &record,
+                     allow_partial ? &truncated : NULL)) {
         return (Slice){0};
     }
 
@@ -68,20 +87,26 @@ static Slice hello_name(Slice payload)
     }
 
     const size_t hello_size = (size_t)handshake[1] << 16 | read_u16(handshake + 2);
-    Slice hello = {take(&record, hello_size), hello_size};
-    if (!hello.bytes || !take(&hello, 34)) {
+    Slice hello;
+    if (!take_prefix(&record, hello_size, &hello, truncated ? &truncated : NULL) ||
+        !take(&hello, 34)) {
         return (Slice){0};
     }
 
     Slice ignored;
     Slice extensions;
+    const uint8_t *extensions_size;
     if (!take_vector(&hello, 1, &ignored) || // Session ID
         !take_vector(&hello, 2, &ignored) || // Cipher suites
         !take_vector(&hello, 1, &ignored) || // Compression methods
-        !take_vector(&hello, 2, &extensions) || hello.size) {
+        !(extensions_size = take(&hello, 2)) ||
+        !take_prefix(&hello, read_u16(extensions_size), &extensions,
+                     truncated ? &truncated : NULL) ||
+        hello.size) {
         return (Slice){0};
     }
 
+    // An extension cut off by the end of the packet ends the search.
     while (extensions.size) {
         const uint8_t *kind = take(&extensions, 2);
         Slice extension;
@@ -102,7 +127,7 @@ size_t split_tls_record(const uint8_t *record, size_t size, const char *hostname
         capacity < size + 5 || !is_discord_hostname(hostname)) {
         return 0;
     }
-    const Slice name = hello_name((Slice){record, size});
+    const Slice name = hello_name((Slice){record, size}, false);
     if (name.size != strlen(hostname) ||
         _strnicmp((const char *)name.bytes, hostname, name.size) != 0) {
         return 0;
@@ -116,8 +141,7 @@ size_t split_tls_record(const uint8_t *record, size_t size, const char *hostname
     return size + 5;
 }
 
-bool split_discord_hello(const uint8_t *packet, size_t size, bool discord_owned,
-                         PacketSplit *split)
+bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit *split)
 {
     enum {
         IPV4_HEADER_SIZE = 20,
@@ -141,9 +165,9 @@ bool split_discord_hello(const uint8_t *packet, size_t size, bool discord_owned,
         return false;
     }
 
-    const Slice name = hello_name((Slice){packet + header_size, size - header_size});
+    const Slice name = hello_name((Slice){packet + header_size, size - header_size}, true);
     if (!name.bytes ||
-        (!discord_owned && !is_discord_domain((const char *)name.bytes, name.size))) {
+        (!any_host && !is_discord_domain((const char *)name.bytes, name.size))) {
         return false;
     }
 

@@ -34,7 +34,7 @@ static bool same_connection(Connection a, Connection b)
            a.client_port == b.client_port && a.server_port == b.server_port;
 }
 
-void watch_discord_reply(const uint8_t *packet, size_t size)
+void watch_reply(const uint8_t *packet, size_t size)
 {
     PWINDIVERT_IPHDR ip;
     PWINDIVERT_TCPHDR tcp;

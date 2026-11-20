@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 int start_reply_capture(void);
-void watch_discord_reply(const uint8_t *packet, size_t size);
+void watch_reply(const uint8_t *packet, size_t size);
 int stop_reply_capture(void);
 
 #endif
