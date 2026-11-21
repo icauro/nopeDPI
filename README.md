@@ -1,9 +1,12 @@
 # nopeDPI
 
 nopeDPI is a local anti-DPI tool for Windows 11 x64, written in C17. It
-uses WinDivert to split TLS ClientHello packets for Discord, in the app or
-a browser, or for every site with `--all`, into two TCP segments. The TLS bytes stay the same. It runs locally with no
-VPN, server, or account and needs administrator rights to open WinDivert.
+uses WinDivert to hide the site name in HTTPS handshakes from censoring
+networks, for every program and site. It splits each TLS ClientHello inside
+the hostname, sends a fake ClientHello first that the server never accepts,
+and sends junk ahead of Discord voice and WebRTC calls. The real TLS bytes
+stay the same. It runs locally with no VPN, server, or account and needs
+administrator rights to open WinDivert.
 
 ## Build
 
@@ -46,7 +49,8 @@ You can also run it from an elevated terminal.
 .\.builds\clang\nopeDPI.exe run
 ```
 
-Open Discord in the desktop app or a browser and try a fresh connection.
+Open a blocked site or Discord, in its app or a browser, and try a fresh
+connection.
 An unauthenticated browser check is to open
 `https://discord.com/api/v10/gateway`. The console shows the process, remote
 address, and hostname for each handshake and whether it was split. Use
@@ -54,13 +58,31 @@ Ctrl+C to stop and see how many handshakes were split and how many tracked
 connections returned an inbound TLS ServerHello or TCP reset. Compare the
 same check with the tool stopped and running on the affected connection.
 
-By default nopeDPI splits handshakes for Discord hostnames from any program,
-plus every handshake from the installed `Discord.exe`. To split the TLS
-hostname of every HTTPS connection, start it with `--all`.
+By default nopeDPI handles every HTTPS connection. To limit it to Discord
+hostnames from any program, plus every handshake from the installed
+`Discord.exe`, start it with `--discord-only`.
 
 ```powershell
-.\.builds\clang\nopeDPI.exe run --all
+.\.builds\clang\nopeDPI.exe run --discord-only
 ```
+
+Before each handshake it handles, nopeDPI sends a decoy: a ClientHello for
+`www.microsoft.com` that the server never accepts. Censors that read it may
+let the real handshake through. Choose how the decoy is kept from the
+server with `--decoy=MODE`:
+
+| Mode | The decoy | When to use |
+| --- | --- | --- |
+| `badseq` (default) | Has sequence numbers outside the TCP window | Safe on any network |
+| `badsum` | Has a wrong TCP checksum | When `badseq` does not help |
+| `ttl=N` | Expires after N network hops | Strongest, but N must be below the hop count to the server, or connections break |
+| `off` | Is not sent | To split only |
+
+When a call starts, nopeDPI sends six zeroed UDP datagrams ahead of the
+first Discord voice packet (its IP discovery request) and, outside
+`--discord-only`, ahead of the first STUN packet of WebRTC calls in
+browsers and other apps. The servers ignore them. Add `--no-udp-decoys` to
+turn this off. Run `nopeDPI --help` for all options.
 
 While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
 all programs. Browsers then fall back to HTTPS over TCP, where the split
@@ -71,15 +93,16 @@ for 30 seconds after nopeDPI tracks a handshake. Windows delivers the
 original packets normally. The counts are diagnostic. A reset alone cannot
 tell you whether Discord or an intermediate device sent it.
 
-nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443 when
-the first packet of the TLS ClientHello carries the whole hostname. Current browsers
-send ClientHellos larger than one packet; those split too when the hostname
-falls in the first packet, and the rest of the ClientHello follows
-unchanged. When the hostname lands in a later packet, the handshake is
-forwarded unchanged. IPv6 packets with extension headers are also
-forwarded unchanged. DNS still uses Windows settings. UDP voice and
-encrypted ClientHello are outside this version, and the proxy below
-connects over IPv4 only.
+nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443.
+Current browsers send ClientHellos larger than one packet. When the
+hostname lands in a later packet, nopeDPI follows the connection and splits
+the packet that carries it. A hostname that already crosses a packet
+boundary goes out as it is. IPv6 packets with extension headers are
+forwarded unchanged. nopeDPI sees every outbound HTTPS packet that carries
+data, so very fast uploads may slow slightly while it runs. DNS still uses
+Windows settings. Encrypted ClientHello (ECH) hides the real hostname
+already, so nopeDPI handles its public outer name like any other. The
+proxy below connects over IPv4 only.
 
 ## Try the Discord HTTPS proxy
 

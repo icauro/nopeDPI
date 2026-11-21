@@ -3,18 +3,21 @@
 #include <stdio.h>
 #include <string.h>
 
-bool parse_tcp(const uint8_t *packet, size_t size, TcpPacket *result)
+bool parse_packet(const uint8_t *packet, size_t size, PacketInfo *result)
 {
     PWINDIVERT_IPHDR ip;
     PWINDIVERT_IPV6HDR ipv6;
     PWINDIVERT_TCPHDR tcp;
+    PWINDIVERT_UDPHDR udp;
+    void *payload;
+    UINT payload_size;
     if (!WinDivertHelperParsePacket(packet, (UINT)size, &ip, &ipv6, NULL, NULL, NULL,
-                                    &tcp, NULL, NULL, NULL, NULL, NULL) ||
-        !tcp || (!ip && !ipv6)) {
+                                    &tcp, &udp, &payload, &payload_size, NULL, NULL) ||
+        (!tcp && !udp) || (!ip && !ipv6)) {
         return false;
     }
 
-    *result = (TcpPacket){0};
+    *result = (PacketInfo){0};
     result->ipv6 = ipv6 != NULL;
     if (ipv6) {
         memcpy(result->source, ipv6->SrcAddr, sizeof result->source);
@@ -23,10 +26,54 @@ bool parse_tcp(const uint8_t *packet, size_t size, TcpPacket *result)
         result->source[0] = ip->SrcAddr;
         result->destination[0] = ip->DstAddr;
     }
-    result->source_port = tcp->SrcPort;
-    result->destination_port = tcp->DstPort;
-    result->reset = tcp->Rst;
+    if (tcp) {
+        result->source_port = tcp->SrcPort;
+        result->destination_port = tcp->DstPort;
+        result->reset = tcp->Rst;
+        result->sequence = WinDivertHelperNtohl(tcp->SeqNum);
+    } else {
+        result->udp = true;
+        result->source_port = udp->SrcPort;
+        result->destination_port = udp->DstPort;
+    }
+    result->payload = payload;
+    result->payload_size = payload ? payload_size : 0;
     return true;
+}
+
+Flow packet_flow(const PacketInfo *info, bool outbound)
+{
+    Flow flow = {.ipv6 = info->ipv6, .udp = info->udp};
+    memcpy(flow.local_ip, outbound ? info->source : info->destination, sizeof flow.local_ip);
+    memcpy(flow.remote_ip, outbound ? info->destination : info->source, sizeof flow.remote_ip);
+    flow.local_port = outbound ? info->source_port : info->destination_port;
+    flow.remote_port = outbound ? info->destination_port : info->source_port;
+    return flow;
+}
+
+bool same_flow(const Flow *a, const Flow *b)
+{
+    return a->ipv6 == b->ipv6 && a->udp == b->udp &&
+           memcmp(a->local_ip, b->local_ip, sizeof a->local_ip) == 0 &&
+           memcmp(a->remote_ip, b->remote_ip, sizeof a->remote_ip) == 0 &&
+           a->local_port == b->local_port && a->remote_port == b->remote_port;
+}
+
+bool send_packet(HANDLE handle, uint8_t *packet, size_t size,
+                 const WINDIVERT_ADDRESS *address, bool bad_checksum)
+{
+    WINDIVERT_ADDRESS copy = *address;
+    if (!WinDivertHelperCalcChecksums(packet, (UINT)size, &copy, 0)) {
+        return false;
+    }
+    PWINDIVERT_TCPHDR tcp;
+    if (bad_checksum &&
+        WinDivertHelperParsePacket(packet, (UINT)size, NULL, NULL, NULL, NULL, NULL, &tcp,
+                                   NULL, NULL, NULL, NULL, NULL) &&
+        tcp) {
+        tcp->Checksum ^= 0xffff;
+    }
+    return WinDivertSend(handle, packet, (UINT)size, NULL, &copy);
 }
 
 void format_address(bool ipv6, const uint32_t address[4], char text[46])

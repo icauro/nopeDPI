@@ -34,7 +34,7 @@ add_link_options(-fuse-ld=lld)
 add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c)
 target_include_directories(nopedpi_common PUBLIC src)
 
-add_executable(nopeDPI src/main.c src/divert.c src/replies.c src/owner.c)
+add_executable(nopeDPI src/main.c src/divert.c src/flows.c src/replies.c src/owner.c)
 target_link_libraries(nopeDPI PRIVATE nopedpi_common WinDivert iphlpapi)
 # WinDivert needs administrator rights, so the embedded manifest asks for them.
 target_link_options(nopeDPI PRIVATE "LINKER:/MANIFESTUAC:level='requireAdministrator'")
@@ -51,7 +51,7 @@ target_link_libraries(nopeDPI-proxy PRIVATE nopedpi_common ws2_32 winhttp)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(nopeDPI_packet_test tests/packet_test.c src/divert.c)
+    add_executable(nopeDPI_packet_test tests/packet_test.c src/divert.c src/flows.c)
     target_link_libraries(nopeDPI_packet_test PRIVATE nopedpi_common WinDivert)
     # The test loads WinDivert.dll, which the nopeDPI build copies beside it.
     add_dependencies(nopeDPI_packet_test nopeDPI)

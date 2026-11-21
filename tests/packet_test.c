@@ -4,6 +4,7 @@
 #include "bytes.h"
 #include "divert.h"
 #include "filter.h"
+#include "flows.h"
 #include "hostname.h"
 #include "packet.h"
 
@@ -85,15 +86,16 @@ static size_t to_ipv6(uint8_t *packet, size_t size)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
-        const char *error = NULL;
-        if (!WinDivertHelperCompileFilter(outbound_filter, WINDIVERT_LAYER_NETWORK,
-                                          NULL, 0, &error, NULL) ||
-            !WinDivertHelperCompileFilter(inbound_filter, WINDIVERT_LAYER_NETWORK,
-                                          NULL, 0, &error, NULL) ||
-            !WinDivertHelperCompileFilter(quic_filter, WINDIVERT_LAYER_NETWORK,
-                                          NULL, 0, &error, NULL)) {
-            fprintf(stderr, "Invalid WinDivert filter: %s\n", error ? error : "unknown error");
-            return 1;
+        const char *const filters[] = {https_filter, discord_voice_filter, all_voice_filter,
+                                       inbound_filter, quic_filter};
+        for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
+            const char *error = NULL;
+            if (!WinDivertHelperCompileFilter(filters[i], WINDIVERT_LAYER_NETWORK, NULL, 0,
+                                              &error, NULL)) {
+                fprintf(stderr, "Invalid WinDivert filter %zu: %s\n", i,
+                        error ? error : "unknown error");
+                return 1;
+            }
         }
 
         WINDIVERT_ADDRESS address = {0};
@@ -105,7 +107,7 @@ int main(int argc, char **argv)
         write_u16(packet + 22, 50000);
         packet[HEADER_SIZE + 5] = 2; // ServerHello marker.
         CHECK(WinDivertHelperEvalFilter(inbound_filter, packet, reply_size, &address));
-        CHECK(!WinDivertHelperEvalFilter(outbound_filter, packet, reply_size, &address));
+        CHECK(!WinDivertHelperEvalFilter(https_filter, packet, reply_size, &address));
         address.Outbound = 1;
         CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, reply_size, &address));
         address.Outbound = 0;
@@ -135,11 +137,43 @@ int main(int argc, char **argv)
         address.Outbound = 0;
         CHECK(!WinDivertHelperEvalFilter(quic_filter, datagram, sizeof datagram, &address));
 
+        // HTTPS: every outbound packet with payload, including ClientHello
+        // continuations, but not bare ACKs.
+        address.Outbound = 1;
+        UINT hello_size = (UINT)make_hello(packet, "example.org");
+        CHECK(WinDivertHelperEvalFilter(https_filter, packet, hello_size, &address));
+        packet[HEADER_SIZE] = 0x42;
+        CHECK(WinDivertHelperEvalFilter(https_filter, packet, hello_size, &address));
+        write_u16(packet + 2, HEADER_SIZE);
+        CHECK(!WinDivertHelperEvalFilter(https_filter, packet, HEADER_SIZE, &address));
+
+        // Calls: the Discord voice IP discovery request, and STUN outside
+        // --discord-only.
+        uint8_t call[20 + 8 + 74] = {0x45};
+        write_u16(call + 2, sizeof call);
+        call[8] = 64;
+        call[9] = 17;
+        write_u16(call + 22, 50007);
+        write_u16(call + 24, 8 + 74);
+        write_u16(call + 28, 1);
+        write_u16(call + 30, 70);
+        CHECK(WinDivertHelperEvalFilter(discord_voice_filter, call, sizeof call, &address));
+        CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(!WinDivertHelperEvalFilter(https_filter, call, sizeof call, &address));
+        write_u16(call + 30, 71);
+        CHECK(!WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        const uint8_t cookie[] = {0x21, 0x12, 0xa4, 0x42};
+        memcpy(call + 32, cookie, sizeof cookie);
+        CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(!WinDivertHelperEvalFilter(discord_voice_filter, call, sizeof call, &address));
+        address.Outbound = 0;
+        CHECK(!WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+
         // IPv6: the same filters match.
         address.IPv6 = 1;
         address.Outbound = 1;
-        UINT hello_size = (UINT)to_ipv6(packet, make_hello(packet, "discord.com"));
-        CHECK(WinDivertHelperEvalFilter(outbound_filter, packet, hello_size, &address));
+        hello_size = (UINT)to_ipv6(packet, make_hello(packet, "discord.com"));
+        CHECK(WinDivertHelperEvalFilter(https_filter, packet, hello_size, &address));
         CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, hello_size, &address));
         uint8_t datagram6[48];
         memcpy(packet, datagram, sizeof datagram);
@@ -181,8 +215,8 @@ int main(int argc, char **argv)
     CHECK(split.first[53] == 0x10 && split.second[53] == 0x18);
     CHECK(memcmp(split.first + 44, packet + 44, 4) == 0);
     CHECK(read_u16(split.second + 46) == split.first_size - HEADER_SIZE - 20 - 1);
-    TcpPacket tcp;
-    CHECK(parse_tcp(packet, size, &tcp) && tcp.ipv6 &&
+    PacketInfo tcp;
+    CHECK(parse_packet(packet, size, &tcp) && tcp.ipv6 && !tcp.udp &&
           tcp.destination_port == WinDivertHelperHtons(443));
     char text[46];
     format_address(true, tcp.destination, text);
@@ -211,6 +245,79 @@ int main(int argc, char **argv)
     const size_t first_packet = HEADER_SIZE + 1400;
     write_u16(packet + 2, first_packet);
     CHECK(!split_hello(packet, first_packet, true, &split));
+
+    // Reassembly: the hostname arrives in the next packet, which gets split.
+    uint8_t next[2048];
+    const size_t next_size = HEADER_SIZE + size - first_packet;
+    memcpy(next, packet, HEADER_SIZE);
+    memcpy(next + HEADER_SIZE, packet + first_packet, size - first_packet);
+    write_u16(next + 2, next_size);
+    write_u32(next + 24, read_u32(packet + 24) + 1400);
+    PacketInfo info;
+    HelloContinuation continuation;
+    const Owner owner = {.pid = 42};
+    CHECK(parse_packet(packet, first_packet, &info));
+    CHECK(!continue_hello(packet, first_packet, &info, &split, &continuation));
+    track_hello(&info, &owner, false);
+    CHECK(continue_hello(packet, first_packet, &info, &split, &continuation));
+    CHECK(!continuation.found); // A retransmission of the first packet.
+    CHECK(parse_packet(next, next_size, &info));
+    CHECK(continue_hello(next, next_size, &info, &split, &continuation));
+    CHECK(continuation.found && continuation.split && continuation.owner.pid == 42);
+    CHECK(strcmp(split.hostname, "discord.com") == 0);
+    CHECK(split.first_size + split.second_size == next_size + HEADER_SIZE);
+    CHECK(read_u32(split.second + 24) ==
+          read_u32(next + 24) + (uint32_t)(split.first_size - HEADER_SIZE));
+    CHECK(memcmp(split.first + HEADER_SIZE, next + HEADER_SIZE,
+                 split.first_size - HEADER_SIZE) == 0);
+    CHECK(memcmp(split.second + HEADER_SIZE, next + split.first_size,
+                 split.second_size - HEADER_SIZE) == 0);
+    CHECK(!continue_hello(next, next_size, &info, &split, &continuation)); // Finished.
+
+    // Without any_host, a non-Discord hostname in the next packet stays whole.
+    size = make_padded_hello(packet, "example.org", 1400);
+    memcpy(next + HEADER_SIZE, packet + first_packet, size - first_packet);
+    write_u16(packet + 2, first_packet);
+    CHECK(parse_packet(packet, first_packet, &info));
+    track_hello(&info, &owner, false);
+    CHECK(parse_packet(next, next_size, &info));
+    CHECK(continue_hello(next, next_size, &info, &split, &continuation));
+    CHECK(!continuation.found && !continuation.split);
+
+    // Decoys: a fake ClientHello for another site, kept from the server.
+    size = make_hello(packet, "discord.com");
+    uint8_t decoy[1024];
+    size_t decoy_size = make_decoy(packet, size, (Decoy){DECOY_BADSEQ, 0}, decoy);
+    size_t offset;
+    size_t length;
+    CHECK(decoy_size > HEADER_SIZE && read_u16(decoy + 2) == decoy_size);
+    CHECK(find_hello_name(decoy + HEADER_SIZE, decoy_size - HEADER_SIZE, &offset, &length) ==
+          HELLO_FOUND);
+    CHECK(length == strlen("www.microsoft.com") &&
+          memcmp(decoy + HEADER_SIZE + offset, "www.microsoft.com", length) == 0);
+    CHECK(read_u32(decoy + 24) == read_u32(packet + 24) - 10000);
+    CHECK(read_u32(decoy + 28) == read_u32(packet + 28) - 66000);
+    decoy_size = make_decoy(packet, size, (Decoy){DECOY_TTL, 3}, decoy);
+    CHECK(decoy[8] == 3 && memcmp(decoy + 24, packet + 24, 8) == 0);
+    CHECK(!make_decoy(packet, size, (Decoy){DECOY_OFF, 0}, decoy));
+    const size_t size6 = to_ipv6(packet, size);
+    decoy_size = make_decoy(packet, size6, (Decoy){DECOY_TTL, 4}, decoy);
+    CHECK(decoy[7] == 4 && read_u16(decoy + 4) == decoy_size - 40);
+
+    // UDP decoys keep the addresses and ports, with a zeroed payload, and go
+    // out once per flow.
+    uint8_t datagram[20 + 8 + 74] = {0x45};
+    write_u16(datagram + 2, sizeof datagram);
+    datagram[9] = 17;
+    write_u16(datagram + 22, 50007);
+    write_u16(datagram + 24, 8 + 74);
+    memset(datagram + 28, 0x77, 74);
+    decoy_size = make_udp_decoy(datagram, sizeof datagram, decoy);
+    CHECK(decoy_size == 20 + 8 + 64 && read_u16(decoy + 2) == decoy_size);
+    CHECK(read_u16(decoy + 24) == 8 + 64 && read_u16(decoy + 22) == 50007 && !decoy[28]);
+    CHECK(parse_packet(datagram, sizeof datagram, &info) && info.udp);
+    CHECK(first_udp_packet(&info));
+    CHECK(!first_udp_packet(&info));
 
     size = make_hello(packet, "notdiscord.gg");
     CHECK(!split_hello(packet, size, false, &split));
@@ -243,7 +350,7 @@ int main(int argc, char **argv)
     CHECK(!is_discord_hostname("a..discord.com"));
     CHECK(!is_discord_hostname("127.0.0.1"));
     CHECK(is_discord_hostname("updates.Discord.com"));
-    packet[6] = 0;
+    packet[6] = 0x20; // More fragments follow.
     CHECK(!split_hello(packet, size, false, &split));
     packet[6] = 0x40;
     write_u16(packet + HEADER_SIZE + 59, 1000);

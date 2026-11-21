@@ -10,7 +10,7 @@
 #include "owner.h"
 #include "divert.h"
 
-static DWORD find_pid(const void *table, const TcpPacket *packet)
+static DWORD find_pid(const void *table, const PacketInfo *packet)
 {
     if (packet->ipv6) {
         const MIB_TCP6TABLE_OWNER_PID *rows = table;
@@ -40,7 +40,7 @@ static DWORD find_pid(const void *table, const TcpPacket *packet)
     return 0;
 }
 
-static DWORD tcp_owner(const TcpPacket *packet)
+static DWORD tcp_owner(const PacketInfo *packet)
 {
     void *table = NULL;
     DWORD bytes = 0;
@@ -106,16 +106,15 @@ static void describe_process(Owner *owner)
     owner->discord = is_discord_path(path);
 }
 
-Owner find_owner(const uint8_t *packet, size_t size)
+Owner find_owner(const PacketInfo *info)
 {
     Owner owner = {0};
-    TcpPacket tcp;
-    if (!parse_tcp(packet, size, &tcp)) {
+    if (info->udp) {
         return owner;
     }
-    owner.ipv6 = tcp.ipv6;
-    format_address(tcp.ipv6, tcp.destination, owner.destination);
-    owner.pid = tcp_owner(&tcp);
+    owner.ipv6 = info->ipv6;
+    format_address(info->ipv6, info->destination, owner.destination);
+    owner.pid = tcp_owner(info);
     if (owner.pid) {
         describe_process(&owner);
     }

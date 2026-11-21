@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "divert.h"
+
 typedef struct {
     uint32_t pid;
     bool discord;          // The installed stable desktop Discord.exe.
@@ -14,6 +16,6 @@ typedef struct {
 } Owner;
 
 // Looks up the process that owns an outbound IPv4 or IPv6 TCP packet.
-Owner find_owner(const uint8_t *packet, size_t size);
+Owner find_owner(const PacketInfo *info);
 
 #endif
