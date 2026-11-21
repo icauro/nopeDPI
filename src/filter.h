@@ -12,7 +12,6 @@
 #define STUN "(udp.PayloadLength >= 20 and udp.Payload32[1] == 0x2112A442)"
 
 static const char https_filter[] = OUTBOUND HTTPS;
-static const char discord_voice_filter[] = OUTBOUND "(" HTTPS " or " DISCORD_VOICE ")";
 static const char all_voice_filter[] =
     OUTBOUND "(" HTTPS " or " DISCORD_VOICE " or " STUN ")";
 

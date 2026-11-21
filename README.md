@@ -58,14 +58,6 @@ Ctrl+C to stop and see how many handshakes were split and how many tracked
 connections returned an inbound TLS ServerHello or TCP reset. Compare the
 same check with the tool stopped and running on the affected connection.
 
-By default nopeDPI handles every HTTPS connection. To limit it to Discord
-hostnames from any program, plus every handshake from the installed
-`Discord.exe`, start it with `--discord-only`.
-
-```powershell
-.\.builds\clang\nopeDPI.exe run --discord-only
-```
-
 Before each handshake it handles, nopeDPI sends a decoy: a ClientHello for
 `www.microsoft.com` that the server never accepts. Censors that read it may
 let the real handshake through. Choose how the decoy is kept from the
@@ -79,9 +71,8 @@ server with `--decoy=MODE`:
 | `off` | Is not sent | To split only |
 
 When a call starts, nopeDPI sends six zeroed UDP datagrams ahead of the
-first Discord voice packet (its IP discovery request) and, outside
-`--discord-only`, ahead of the first STUN packet of WebRTC calls in
-browsers and other apps. The servers ignore them. Add `--no-udp-decoys` to
+first Discord voice packet (its IP discovery request) and ahead of the
+first STUN packet of WebRTC calls in browsers and other apps. The servers ignore them. Add `--no-udp-decoys` to
 turn this off. Run `nopeDPI --help` for all options.
 
 While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
@@ -91,7 +82,7 @@ applies. Add `--allow-quic` to leave QUIC alone.
 Inbound capture is read-only. It matches replies by IP addresses and ports
 for 30 seconds after nopeDPI tracks a handshake. Windows delivers the
 original packets normally. The counts are diagnostic. A reset alone cannot
-tell you whether Discord or an intermediate device sent it.
+tell you whether the server or an intermediate device sent it.
 
 nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443.
 Current browsers send ClientHellos larger than one packet. When the
@@ -104,38 +95,19 @@ Windows settings, but at startup nopeDPI checks them: when discord.com
 resolves outside Cloudflare, which serves all of Discord, the answer is
 probably faked to point at a block page. nopeDPI then asks before switching
 your connected network adapters to Quad9 DNS (9.9.9.9) with DNS over
-HTTPS. Run `nopeDPI --restore-dns` to go back to your network's DNS. It also
-warns when a Discord site connects outside Cloudflare while it runs.
+HTTPS. Run `nopeDPI --restore-dns` to go back to your network's DNS.
 Encrypted ClientHello (ECH) hides the real hostname
-already, so nopeDPI handles its public outer name like any other. The
-proxy below connects over IPv4 only.
-
-## Try the Discord HTTPS proxy
-
-`nopeDPI-proxy.exe` is a separate C17 executable in the same build folder.
-It listens on `127.0.0.1:18747` without elevation. It accepts HTTPS tunnels
-for Discord domains, resolves them through Cloudflare DNS over HTTPS, and
-relays the ClientHello as two TLS records. Discord still negotiates TLS
-and verifies the server certificate. UDP voice is outside this mode.
-
-Double-click `nopeDPI-proxy.exe` to start the proxy and launch the installed
-stable Discord client through it. If Discord is already open, close it
-completely, including its system tray icon, then press Enter in the proxy
-console. Leave that console open during the test. The launch settings
-apply to the new Discord process and its children.
-
-The proxy logs destination hostnames and whether it sent two records.
-A successful desktop test needs to pass the updater and load Discord.
-Stop the proxy with Ctrl+C and start Discord normally to return to the
-regular route. To run just the listener, pass `--proxy-only`.
+already, so nopeDPI handles its public outer name like any other.
 
 ## Diagnose an unreachable connection
 
-Run `python _tools/check_discord_connection.py` to compare Windows and
-encrypted DNS answers. It tests HTTPS with certificate verification and
-compares one TLS ClientHello record with two for the encrypted DNS result.
-The check uses public Discord endpoints with no account credentials. The
-updater and gateway hosts can return an HTTP error to these probes after a
-successful TLS handshake. Any HTTP status confirms that HTTPS responded.
+Run `python _tools/check_connection.py discord.com pastebin.com` with the
+sites you want to test, or with no arguments for a few Discord hosts. For
+each site it compares the Windows DNS answer with an encrypted DNS answer,
+tests HTTPS with certificate verification, and compares one TLS
+ClientHello record with two for the encrypted DNS result. Run it with
+nopeDPI stopped to see what the network blocks. Some hosts return an HTTP
+error to these probes after a successful TLS handshake. Any HTTP status
+confirms that HTTPS responded.
 
 See the [development overview](_dev_guide/overview.md) for workspace guidance.

@@ -2,8 +2,6 @@
 
 #include <string.h>
 
-#include "hostname.h"
-
 enum {
     MAX_HELLOS = 16,
     HELLO_TIME_MS = 3000,
@@ -15,7 +13,6 @@ typedef struct {
     Flow flow;
     ULONGLONG expires;
     Owner owner;
-    bool any_host;
     uint32_t next_sequence;
     size_t size;
     uint8_t bytes[TLS_RECORD_MAX];
@@ -29,7 +26,7 @@ typedef struct {
 static PendingHello hellos[MAX_HELLOS];
 static SeenFlow udp_flows[MAX_UDP_FLOWS];
 
-void track_hello(const PacketInfo *info, const Owner *owner, bool any_host)
+void track_hello(const PacketInfo *info, const Owner *owner)
 {
     if (info->payload_size > TLS_RECORD_MAX) {
         return;
@@ -43,7 +40,6 @@ void track_hello(const PacketInfo *info, const Owner *owner, bool any_host)
     hello->flow = packet_flow(info, true);
     hello->expires = GetTickCount64() + HELLO_TIME_MS;
     hello->owner = *owner;
-    hello->any_host = any_host;
     hello->next_sequence = info->sequence + (uint32_t)info->payload_size;
     hello->size = info->payload_size;
     memcpy(hello->bytes, info->payload, info->payload_size);
@@ -89,7 +85,7 @@ bool continue_hello(const uint8_t *packet, size_t size, const PacketInfo *info,
     }
     hello->expires = 0;
     const char *name = (const char *)hello->bytes + offset;
-    if (status != HELLO_FOUND || (!hello->any_host && !is_discord_domain(name, length))) {
+    if (status != HELLO_FOUND) {
         return true;
     }
     result->found = true;

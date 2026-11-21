@@ -46,17 +46,14 @@ size_t https_payload_offset(const uint8_t *packet, size_t size);
 // Splits an outbound HTTPS packet at a packet offset inside its payload.
 bool split_segment(const uint8_t *packet, size_t size, size_t cut, PacketSplit *split);
 // Splits a ClientHello packet in the middle of its SNI hostname. The rest
-// of the ClientHello may follow in later packets. Without any_host, only
-// Discord hostnames qualify. Returns false for traffic outside this scope.
-bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit *split);
+// of the ClientHello may follow in later packets. Returns false when the
+// packet has no complete hostname to split.
+bool split_hello(const uint8_t *packet, size_t size, PacketSplit *split);
 // Writes a fake ClientHello for an unblocked site, with the headers of an
 // outbound HTTPS packet. Returns its size, or zero.
 size_t make_decoy(const uint8_t *packet, size_t size, Decoy decoy, uint8_t *output);
 // Writes a UDP datagram with the headers of the given one and a zeroed
 // payload. Returns its size, or zero.
 size_t make_udp_decoy(const uint8_t *packet, size_t size, uint8_t *output);
-// Returns the size of the two records written to output, or zero.
-size_t split_tls_record(const uint8_t *record, size_t size, const char *hostname,
-                        uint8_t *output, size_t capacity);
 
 #endif

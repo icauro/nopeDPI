@@ -124,27 +124,6 @@ HelloStatus find_hello_name(const uint8_t *stream, size_t size, size_t *offset,
     return truncated ? HELLO_INCOMPLETE : HELLO_INVALID;
 }
 
-size_t split_tls_record(const uint8_t *record, size_t size, const char *hostname,
-                        uint8_t *output, size_t capacity)
-{
-    size_t offset;
-    size_t length;
-    if (size < 5 || size > TLS_RECORD_MAX || read_u16(record + 3) != size - 5 ||
-        capacity < size + 5 || !is_discord_hostname(hostname) ||
-        find_hello_name(record, size, &offset, &length) != HELLO_FOUND ||
-        length != strlen(hostname) ||
-        _strnicmp((const char *)record + offset, hostname, length) != 0) {
-        return 0;
-    }
-    const size_t boundary = offset + length / 2;
-    memcpy(output, record, boundary);
-    write_u16(output + 3, boundary - 5);
-    memcpy(output + boundary, record, 3);
-    write_u16(output + boundary + 3, size - boundary);
-    memcpy(output + boundary + 5, record + boundary, size - boundary);
-    return size + 5;
-}
-
 enum {
     IPV4_HEADER_SIZE = 20,
     IPV6_HEADER_SIZE = 40,
@@ -217,7 +196,7 @@ bool split_segment(const uint8_t *packet, size_t size, size_t cut, PacketSplit *
     return true;
 }
 
-bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit *split)
+bool split_hello(const uint8_t *packet, size_t size, PacketSplit *split)
 {
     const size_t header_size = https_payload_offset(packet, size);
     size_t offset;
@@ -228,8 +207,7 @@ bool split_hello(const uint8_t *packet, size_t size, bool any_host, PacketSplit 
         return false;
     }
     const uint8_t *name = packet + header_size + offset;
-    if ((!any_host && !is_discord_domain((const char *)name, length)) ||
-        !split_segment(packet, size, header_size + offset + length / 2, split)) {
+    if (!split_segment(packet, size, header_size + offset + length / 2, split)) {
         return false;
     }
     memcpy(split->hostname, name, length);

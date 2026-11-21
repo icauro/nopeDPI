@@ -1,21 +1,19 @@
-"""Compare verified Discord HTTPS requests using Windows DNS and encrypted DNS."""
+"""Compare verified HTTPS requests to sites using Windows DNS and encrypted DNS."""
 
 import http.client
 import ipaddress
 import json
 import socket
 import ssl
+import sys
 import time
 import urllib.parse
 import urllib.request
 
 TIMEOUT = 5
-ENDPOINTS = (
+# Used when no hostnames are given.
+DEFAULT_ENDPOINTS = (
     ("discord.com", "/api/v10/gateway"),
-    (
-        "updates.discord.com",
-        "/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64",
-    ),
     ("gateway.discord.gg", "/"),
 )
 
@@ -129,7 +127,8 @@ def fragmented_https_status(host, path, address, context):
 
 def main():
     context = ssl.create_default_context()
-    for host, path in ENDPOINTS:
+    endpoints = [(host, "/") for host in sys.argv[1:]] or DEFAULT_ENDPOINTS
+    for host, path in endpoints:
         print(host)
         for label, resolve, probes in (
             ("Windows DNS", ipv4_addresses, (("HTTPS", https_status),)),

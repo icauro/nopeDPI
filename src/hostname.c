@@ -28,44 +28,6 @@ bool is_valid_hostname(const char *name, size_t size)
     return label_size && name[size - 1] != '-';
 }
 
-bool is_discord_domain(const char *name, size_t size)
-{
-    static const char *const domains[] = {
-        "discord.com", "discord.gg", "discordapp.com", "discordapp.net",
-        "discord.media"
-    };
-
-    for (size_t i = 0; i < sizeof domains / sizeof domains[0]; ++i) {
-        const size_t length = strlen(domains[i]);
-        if (size < length) {
-            continue;
-        }
-        const size_t start = size - length;
-        if ((!start || name[start - 1] == '.') &&
-            _strnicmp(name + start, domains[i], length) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool is_discord_hostname(const char *hostname)
-{
-    const size_t size = strlen(hostname);
-    return is_valid_hostname(hostname, size) && is_discord_domain(hostname, size);
-}
-
-bool expects_cloudflare(const char *hostname)
-{
-    const size_t size = strlen(hostname);
-    static const char media[] = "discord.media";
-    const size_t media_size = sizeof media - 1;
-    const bool voice = size >= media_size &&
-                       (size == media_size || hostname[size - media_size - 1] == '.') &&
-                       _stricmp(hostname + size - media_size, media) == 0;
-    return !voice && is_discord_domain(hostname, size);
-}
-
 typedef struct {
     uint8_t prefix[4]; // Leading bytes of the address.
     uint8_t bits;

@@ -18,8 +18,8 @@ typedef struct {
 } HelloContinuation;
 
 // Remembers an outbound ClientHello whose hostname is not in its first
-// packet. Without any_host, only a Discord hostname gets split.
-void track_hello(const PacketInfo *info, const Owner *owner, bool any_host);
+// packet.
+void track_hello(const PacketInfo *info, const Owner *owner);
 // Feeds a later outbound packet. Returns false when it does not continue a
 // tracked ClientHello.
 bool continue_hello(const uint8_t *packet, size_t size, const PacketInfo *info,

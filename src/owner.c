@@ -67,23 +67,6 @@ static DWORD tcp_owner(const PacketInfo *packet)
     return pid;
 }
 
-// Stable Discord uses Discord\app-<version>\Discord.exe.
-static bool is_discord_path(wchar_t *path)
-{
-    wchar_t *exe = wcsrchr(path, L'\\');
-    if (!exe || _wcsicmp(exe + 1, L"Discord.exe") != 0) {
-        return false;
-    }
-    *exe = L'\0';
-    wchar_t *version = wcsrchr(path, L'\\');
-    if (!version || _wcsnicmp(version + 1, L"app-", 4) != 0 || !version[5]) {
-        return false;
-    }
-    *version = L'\0';
-    const wchar_t *directory = wcsrchr(path, L'\\');
-    return directory && _wcsicmp(directory + 1, L"Discord") == 0;
-}
-
 static void describe_process(Owner *owner)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner->pid);
@@ -103,7 +86,6 @@ static void describe_process(Owner *owner)
                              owner->exe, sizeof owner->exe, NULL, NULL)) {
         owner->exe[0] = '\0';
     }
-    owner->discord = is_discord_path(path);
 }
 
 Owner find_owner(const PacketInfo *info)

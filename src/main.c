@@ -8,7 +8,6 @@
 #include "dns_fix.h"
 #include "filter.h"
 #include "flows.h"
-#include "hostname.h"
 #include "owner.h"
 #include "packet.h"
 #include "replies.h"
@@ -16,9 +15,8 @@
 enum { UDP_DECOYS = 6 };
 
 typedef struct {
-    bool all_hosts;  // Split every TLS hostname, not only Discord domains.
     bool block_quic; // Drop outbound UDP 443 so browsers fall back to TCP.
-    bool udp_decoys; // Send junk datagrams before Discord voice and STUN.
+    bool udp_decoys; // Send junk datagrams before voice and video calls.
     Decoy decoy;     // Fake ClientHello sent before each real one.
 } Options;
 
@@ -52,28 +50,6 @@ static void log_handshake(const Owner *owner, const char *hostname, const char *
            owner->exe[0] ? owner->exe : "unknown process", owner->pid,
            owner->ipv6 ? "[" : "", owner->destination[0] ? owner->destination : "unknown",
            owner->ipv6 ? "]" : "", hostname[0] ? " " : "", hostname, action);
-    fflush(stdout);
-}
-
-// Discord sites live on Cloudflare. Another address usually means the DNS
-// answer was faked to point at a block page, which no split can get past.
-static void check_dns(const PacketInfo *info, const char *hostname)
-{
-    static uint32_t warned[4];
-    static bool warned_ipv6;
-    if (!hostname[0] || !expects_cloudflare(hostname) ||
-        is_cloudflare_address(info->ipv6, info->destination) ||
-        (warned_ipv6 == info->ipv6 && memcmp(warned, info->destination, sizeof warned) == 0)) {
-        return;
-    }
-    memcpy(warned, info->destination, sizeof warned);
-    warned_ipv6 = info->ipv6;
-    char destination[46];
-    format_address(info->ipv6, info->destination, destination);
-    printf("Warning: %s resolved to %s, which is not a Discord (Cloudflare) address.\n"
-           "  Your DNS is probably sending it to a block page. Turn on secure DNS\n"
-           "  (DNS over HTTPS) in your browser or Windows, then run ipconfig /flushdns.\n",
-           hostname, destination);
     fflush(stdout);
 }
 
@@ -128,14 +104,13 @@ static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
                                                    &offset, &length);
         if (status != HELLO_INVALID && https_payload_offset(packet, size)) {
             owner = find_owner(info);
-            const bool wanted = options.all_hosts || owner.discord;
             if (status == HELLO_INCOMPLETE) {
-                track_hello(info, &owner, wanted);
-                decoy = wanted;
+                track_hello(info, &owner);
+                decoy = true;
             } else {
-                use_split = split_hello(packet, size, wanted, &split);
+                use_split = split_hello(packet, size, &split);
                 decoy = use_split;
-                log = use_split || owner.discord;
+                log = use_split;
                 hostname = use_split ? split.hostname : "";
             }
         }
@@ -160,7 +135,6 @@ static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
     }
     if (log) {
         log_handshake(&owner, hostname, sent_split ? "split" : "forwarded unchanged");
-        check_dns(info, hostname);
     }
     return true;
 }
@@ -169,9 +143,7 @@ static void describe_options(Options options)
 {
     static const char *const decoys[] = {"no decoys", "bad-sequence decoys",
                                          "bad-checksum decoys", "low-TTL decoys"};
-    printf("Splitting TLS handshakes for %s, with %s",
-           options.all_hosts ? "every hostname" : "Discord hostnames and Discord.exe",
-           decoys[options.decoy.mode]);
+    printf("Splitting TLS handshakes with %s", decoys[options.decoy.mode]);
     if (options.udp_decoys) {
         printf(", UDP call decoys");
     }
@@ -197,10 +169,8 @@ static int capture_packets(Options options)
         }
         return 1;
     }
-    const char *filter = !options.udp_decoys ? https_filter
-                         : options.all_hosts ? all_voice_filter
-                                             : discord_voice_filter;
-    divert = open_divert(filter, 0, "outbound capture");
+    divert = open_divert(options.udp_decoys ? all_voice_filter : https_filter, 0,
+                         "outbound capture");
     if (divert == INVALID_HANDLE_VALUE || !SetConsoleCtrlHandler(stop_capture, TRUE)) {
         if (divert != INVALID_HANDLE_VALUE) {
             fprintf(stderr, "Cannot install Ctrl+C handler (Windows error %lu).\n",
@@ -313,27 +283,23 @@ int main(int argc, char **argv)
         return restore_dns() ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Usage: nopeDPI [run] [--discord-only] [--decoy=MODE] [--no-udp-decoys]\n"
-             "               [--allow-quic]\n"
+        puts("Usage: nopeDPI [run] [--decoy=MODE] [--no-udp-decoys] [--allow-quic]\n"
              "       nopeDPI --restore-dns\n"
              "       nopeDPI --help\n"
              "  --restore-dns    undo the DNS switch nopeDPI offers when discord.com\n"
              "                   resolves to a block page\n"
-             "  --discord-only   split only Discord hostnames and Discord.exe traffic\n"
              "  --decoy=MODE     fake ClientHello before the real one: badseq (default),\n"
              "                   badsum, ttl=N (expires after N hops), or off\n"
-             "  --no-udp-decoys  do not send junk before Discord voice and WebRTC calls\n"
+             "  --no-udp-decoys  do not send junk before voice and WebRTC calls\n"
              "  --allow-quic     keep QUIC (HTTP/3 over UDP 443) instead of blocking it");
         return 0;
     }
-    Options options = {true, true, true, {DECOY_BADSEQ, 0}};
+    Options options = {true, true, {DECOY_BADSEQ, 0}};
     for (int i = 1; i < argc; ++i) {
         if (i == 1 && strcmp(argv[i], "run") == 0) {
             continue;
         }
-        if (strcmp(argv[i], "--discord-only") == 0) {
-            options.all_hosts = false;
-        } else if (strcmp(argv[i], "--allow-quic") == 0) {
+        if (strcmp(argv[i], "--allow-quic") == 0) {
             options.block_quic = false;
         } else if (strcmp(argv[i], "--no-udp-decoys") == 0) {
             options.udp_decoys = false;

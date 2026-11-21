@@ -9,7 +9,6 @@
 
 typedef struct {
     uint32_t pid;
-    bool discord;          // The installed stable desktop Discord.exe.
     char exe[64];          // Executable file name, or empty when unknown.
     bool ipv6;
     char destination[46];  // Remote address, or empty when the packet is not TCP.

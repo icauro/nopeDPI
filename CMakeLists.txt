@@ -30,7 +30,7 @@ add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic>")
 add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN>")
 add_link_options(-fuse-ld=lld)
 
-# Parsing and console helpers shared by both programs and the tests.
+# Parsing and console helpers shared by the program and the tests.
 add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c)
 target_include_directories(nopedpi_common PUBLIC src)
 
@@ -47,9 +47,6 @@ add_custom_command(TARGET nopeDPI POST_BUILD
     VERBATIM
 )
 
-add_executable(nopeDPI-proxy src/proxy.c src/discord_dns.c src/discord_launcher.c)
-target_link_libraries(nopeDPI-proxy PRIVATE nopedpi_common ws2_32 winhttp)
-
 include(CTest)
 if(BUILD_TESTING)
     add_executable(nopeDPI_packet_test tests/packet_test.c src/divert.c src/flows.c)
@@ -58,5 +55,4 @@ if(BUILD_TESTING)
     add_dependencies(nopeDPI_packet_test nopeDPI)
     add_test(NAME packet_split COMMAND nopeDPI_packet_test)
     add_test(NAME filter_compiles COMMAND nopeDPI_packet_test --check-filter)
-    add_test(NAME proxy_help COMMAND nopeDPI-proxy --help)
 endif()

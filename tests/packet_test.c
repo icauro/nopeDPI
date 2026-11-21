@@ -86,7 +86,7 @@ static size_t to_ipv6(uint8_t *packet, size_t size)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
-        const char *const filters[] = {https_filter, discord_voice_filter, all_voice_filter,
+        const char *const filters[] = {https_filter, all_voice_filter,
                                        inbound_filter, quic_filter};
         for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
             const char *error = NULL;
@@ -147,8 +147,7 @@ int main(int argc, char **argv)
         write_u16(packet + 2, HEADER_SIZE);
         CHECK(!WinDivertHelperEvalFilter(https_filter, packet, HEADER_SIZE, &address));
 
-        // Calls: the Discord voice IP discovery request, and STUN outside
-        // --discord-only.
+        // Calls: the Discord voice IP discovery request and STUN.
         uint8_t call[20 + 8 + 74] = {0x45};
         write_u16(call + 2, sizeof call);
         call[8] = 64;
@@ -157,7 +156,6 @@ int main(int argc, char **argv)
         write_u16(call + 24, 8 + 74);
         write_u16(call + 28, 1);
         write_u16(call + 30, 70);
-        CHECK(WinDivertHelperEvalFilter(discord_voice_filter, call, sizeof call, &address));
         CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
         CHECK(!WinDivertHelperEvalFilter(https_filter, call, sizeof call, &address));
         write_u16(call + 30, 71);
@@ -165,7 +163,6 @@ int main(int argc, char **argv)
         const uint8_t cookie[] = {0x21, 0x12, 0xa4, 0x42};
         memcpy(call + 32, cookie, sizeof cookie);
         CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
-        CHECK(!WinDivertHelperEvalFilter(discord_voice_filter, call, sizeof call, &address));
         address.Outbound = 0;
         CHECK(!WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
 
@@ -189,7 +186,7 @@ int main(int argc, char **argv)
     PacketSplit split;
     const char *host = "gateway.Discord.GG";
     size_t size = make_hello(packet, host);
-    CHECK(split_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, &split));
     CHECK(strcmp(split.hostname, host) == 0);
     CHECK(split.first_size == HEADER_SIZE + 61 + strlen(host) / 2);
     CHECK(split.first_size + split.second_size == size + HEADER_SIZE);
@@ -207,7 +204,7 @@ int main(int argc, char **argv)
     // IPv6: a 40-byte header, payload length at offset 4, no extension headers.
     const size_t size4 = size;
     size = to_ipv6(packet, size);
-    CHECK(split_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, &split));
     CHECK(strcmp(split.hostname, host) == 0);
     CHECK(split.first_size + split.second_size == size + HEADER_SIZE + 20);
     CHECK(read_u16(split.first + 4) == split.first_size - 40);
@@ -222,7 +219,7 @@ int main(int argc, char **argv)
     format_address(true, tcp.destination, text);
     CHECK(strcmp(text, "2001:db8::2") == 0);
     packet[6] = 0; // Hop-by-hop extension header: not handled.
-    CHECK(!split_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, &split));
     size = make_hello(packet, host);
     CHECK(size == size4);
 
@@ -231,20 +228,20 @@ int main(int argc, char **argv)
     const size_t name_end = HEADER_SIZE + 61 + strlen(host);
     for (size_t cut = HEADER_SIZE; cut < size; ++cut) {
         write_u16(packet + 2, cut);
-        CHECK(split_hello(packet, cut, false, &split) == (cut >= name_end));
+        CHECK(split_hello(packet, cut, &split) == (cut >= name_end));
     }
     write_u16(packet + 2, name_end);
-    CHECK(split_hello(packet, name_end, false, &split));
+    CHECK(split_hello(packet, name_end, &split));
     CHECK(split.first_size + split.second_size == name_end + HEADER_SIZE);
     CHECK(memcmp(split.second + HEADER_SIZE, packet + split.first_size,
                  split.second_size - HEADER_SIZE) == 0);
 
     // Hostname past the end of the first packet: forward unchanged.
     size = make_padded_hello(packet, "discord.com", 1400);
-    CHECK(split_hello(packet, size, false, &split));
+    CHECK(split_hello(packet, size, &split));
     const size_t first_packet = HEADER_SIZE + 1400;
     write_u16(packet + 2, first_packet);
-    CHECK(!split_hello(packet, first_packet, true, &split));
+    CHECK(!split_hello(packet, first_packet, &split));
 
     // Reassembly: the hostname arrives in the next packet, which gets split.
     uint8_t next[2048];
@@ -258,7 +255,7 @@ int main(int argc, char **argv)
     const Owner owner = {.pid = 42};
     CHECK(parse_packet(packet, first_packet, &info));
     CHECK(!continue_hello(packet, first_packet, &info, &split, &continuation));
-    track_hello(&info, &owner, false);
+    track_hello(&info, &owner);
     CHECK(continue_hello(packet, first_packet, &info, &split, &continuation));
     CHECK(!continuation.found); // A retransmission of the first packet.
     CHECK(parse_packet(next, next_size, &info));
@@ -273,16 +270,6 @@ int main(int argc, char **argv)
     CHECK(memcmp(split.second + HEADER_SIZE, next + split.first_size,
                  split.second_size - HEADER_SIZE) == 0);
     CHECK(!continue_hello(next, next_size, &info, &split, &continuation)); // Finished.
-
-    // Without any_host, a non-Discord hostname in the next packet stays whole.
-    size = make_padded_hello(packet, "example.org", 1400);
-    memcpy(next + HEADER_SIZE, packet + first_packet, size - first_packet);
-    write_u16(packet + 2, first_packet);
-    CHECK(parse_packet(packet, first_packet, &info));
-    track_hello(&info, &owner, false);
-    CHECK(parse_packet(next, next_size, &info));
-    CHECK(continue_hello(next, next_size, &info, &split, &continuation));
-    CHECK(!continuation.found && !continuation.split);
 
     // Decoys: a fake ClientHello for another site, kept from the server.
     size = make_hello(packet, "discord.com");
@@ -319,41 +306,14 @@ int main(int argc, char **argv)
     CHECK(first_udp_packet(&info));
     CHECK(!first_udp_packet(&info));
 
-    size = make_hello(packet, "notdiscord.gg");
-    CHECK(!split_hello(packet, size, false, &split));
-    CHECK(split_hello(packet, size, true, &split));
     size = make_hello(packet, "discord.gg.example.org");
-    CHECK(!split_hello(packet, size, false, &split));
-    CHECK(split_hello(packet, size, true, &split));
+    CHECK(split_hello(packet, size, &split));
     CHECK(strcmp(split.hostname, "discord.gg.example.org") == 0);
     packet[HEADER_SIZE + 61] = '\n';
-    CHECK(!split_hello(packet, size, true, &split));
+    CHECK(!split_hello(packet, size, &split));
     size = make_hello(packet, "discord.com");
-    CHECK(split_hello(packet, size, false, &split));
-    const uint8_t *record = packet + HEADER_SIZE;
-    const size_t record_size = size - HEADER_SIZE;
-    uint8_t records[2048];
-    CHECK(split_tls_record(record, record_size, "DISCORD.COM", records, sizeof records) ==
-          record_size + 5);
-    const size_t first_payload = read_u16(records + 3);
-    const size_t second_header = first_payload + 5;
-    CHECK(first_payload == 56 + strlen("discord.com") / 2);
-    CHECK(memcmp(record, records + second_header, 3) == 0);
-    CHECK(read_u16(records + second_header + 3) == record_size - second_header);
-    CHECK(memcmp(record + 5, records + 5, first_payload) == 0);
-    CHECK(memcmp(record + second_header, records + second_header + 5,
-                 record_size - second_header) == 0);
-    CHECK(!split_tls_record(record, record_size, "other.discord.com", records, sizeof records));
-    CHECK(!split_tls_record(record, record_size, "discord.com", records, record_size));
-    CHECK(!split_tls_record(record, record_size - 1, "discord.com", records, sizeof records));
-    CHECK(!is_discord_hostname("discord.com.example.org"));
-    CHECK(!is_discord_hostname("a..discord.com"));
-    CHECK(!is_discord_hostname("127.0.0.1"));
-    CHECK(is_discord_hostname("updates.Discord.com"));
 
-    // DNS check: Discord sites expect Cloudflare, voice servers do not.
-    CHECK(expects_cloudflare("discord.com") && expects_cloudflare("cdn.discordapp.com"));
-    CHECK(!expects_cloudflare("c-fra05.discord.media") && !expects_cloudflare("proton.me"));
+    // Cloudflare ranges.
     const uint8_t real4[4] = {162, 159, 128, 233};
     const uint8_t block4[4] = {195, 175, 254, 2};
     const uint8_t edge4[4] = {104, 23, 255, 255};
@@ -368,9 +328,9 @@ int main(int argc, char **argv)
     real6[3] = 0xc8;
     CHECK(!is_cloudflare_address(true, real6));
     packet[6] = 0x20; // More fragments follow.
-    CHECK(!split_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, &split));
     packet[6] = 0x40;
     write_u16(packet + HEADER_SIZE + 59, 1000);
-    CHECK(!split_hello(packet, size, false, &split));
+    CHECK(!split_hello(packet, size, &split));
     return 0;
 }
