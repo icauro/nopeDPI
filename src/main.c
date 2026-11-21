@@ -7,6 +7,7 @@
 #include "divert.h"
 #include "filter.h"
 #include "flows.h"
+#include "hostname.h"
 #include "owner.h"
 #include "packet.h"
 #include "replies.h"
@@ -50,6 +51,28 @@ static void log_handshake(const Owner *owner, const char *hostname, const char *
            owner->exe[0] ? owner->exe : "unknown process", owner->pid,
            owner->ipv6 ? "[" : "", owner->destination[0] ? owner->destination : "unknown",
            owner->ipv6 ? "]" : "", hostname[0] ? " " : "", hostname, action);
+    fflush(stdout);
+}
+
+// Discord sites live on Cloudflare. Another address usually means the DNS
+// answer was faked to point at a block page, which no split can get past.
+static void check_dns(const PacketInfo *info, const char *hostname)
+{
+    static uint32_t warned[4];
+    static bool warned_ipv6;
+    if (!hostname[0] || !expects_cloudflare(hostname) ||
+        is_cloudflare_address(info->ipv6, info->destination) ||
+        (warned_ipv6 == info->ipv6 && memcmp(warned, info->destination, sizeof warned) == 0)) {
+        return;
+    }
+    memcpy(warned, info->destination, sizeof warned);
+    warned_ipv6 = info->ipv6;
+    char destination[46];
+    format_address(info->ipv6, info->destination, destination);
+    printf("Warning: %s resolved to %s, which is not a Discord (Cloudflare) address.\n"
+           "  Your DNS is probably sending it to a block page. Turn on secure DNS\n"
+           "  (DNS over HTTPS) in your browser or Windows, then run ipconfig /flushdns.\n",
+           hostname, destination);
     fflush(stdout);
 }
 
@@ -136,6 +159,7 @@ static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
     }
     if (log) {
         log_handshake(&owner, hostname, sent_split ? "split" : "forwarded unchanged");
+        check_dns(info, hostname);
     }
     return true;
 }

@@ -350,6 +350,23 @@ int main(int argc, char **argv)
     CHECK(!is_discord_hostname("a..discord.com"));
     CHECK(!is_discord_hostname("127.0.0.1"));
     CHECK(is_discord_hostname("updates.Discord.com"));
+
+    // DNS check: Discord sites expect Cloudflare, voice servers do not.
+    CHECK(expects_cloudflare("discord.com") && expects_cloudflare("cdn.discordapp.com"));
+    CHECK(!expects_cloudflare("c-fra05.discord.media") && !expects_cloudflare("proton.me"));
+    const uint8_t real4[4] = {162, 159, 128, 233};
+    const uint8_t block4[4] = {195, 175, 254, 2};
+    const uint8_t edge4[4] = {104, 23, 255, 255};
+    const uint8_t past4[4] = {104, 32, 0, 0};
+    CHECK(is_cloudflare_address(false, real4) && is_cloudflare_address(false, edge4));
+    CHECK(!is_cloudflare_address(false, block4) && !is_cloudflare_address(false, past4));
+    uint8_t real6[16] = {0x26, 0x06, 0x47, 0x00};
+    uint8_t block6[16] = {0x2a, 0x01, 0x03, 0x58, 0x40, 0x14, 0x0a, 0x00};
+    CHECK(is_cloudflare_address(true, real6) && !is_cloudflare_address(true, block6));
+    real6[0] = 0x2a, real6[1] = 0x06, real6[2] = 0x98, real6[3] = 0xc7;
+    CHECK(is_cloudflare_address(true, real6));
+    real6[3] = 0xc8;
+    CHECK(!is_cloudflare_address(true, real6));
     packet[6] = 0x20; // More fragments follow.
     CHECK(!split_hello(packet, size, false, &split));
     packet[6] = 0x40;

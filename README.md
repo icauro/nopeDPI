@@ -100,7 +100,10 @@ the packet that carries it. A hostname that already crosses a packet
 boundary goes out as it is. IPv6 packets with extension headers are
 forwarded unchanged. nopeDPI sees every outbound HTTPS packet that carries
 data, so very fast uploads may slow slightly while it runs. DNS still uses
-Windows settings. Encrypted ClientHello (ECH) hides the real hostname
+Windows settings. When a Discord site connects to an address outside
+Cloudflare, which serves all of Discord, nopeDPI warns that your DNS is
+probably faked and suggests turning on secure DNS (DNS over HTTPS).
+Encrypted ClientHello (ECH) hides the real hostname
 already, so nopeDPI handles its public outer name like any other. The
 proxy below connects over IPv4 only.
 
