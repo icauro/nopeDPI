@@ -103,7 +103,7 @@ data, so very fast uploads may slow slightly while it runs. DNS still uses
 Windows settings, but at startup nopeDPI checks them: when discord.com
 resolves outside Cloudflare, which serves all of Discord, the answer is
 probably faked to point at a block page. nopeDPI then asks before switching
-your connected network adapters to Cloudflare DNS (1.1.1.1) with DNS over
+your connected network adapters to Quad9 DNS (9.9.9.9) with DNS over
 HTTPS. Run `nopeDPI --restore-dns` to go back to your network's DNS. It also
 warns when a Discord site connects outside Cloudflare while it runs.
 Encrypted ClientHello (ECH) hides the real hostname

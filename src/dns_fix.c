@@ -18,9 +18,9 @@ typedef struct {
     PWSTR servers; // Comma-separated, as SetInterfaceDnsSettings expects.
 } DnsFamily;
 
-static const DnsFamily cloudflare[] = {
-    {false, L"1.1.1.1,1.0.0.1"},
-    {true, L"2606:4700:4700::1111,2606:4700:4700::1001"},
+static const DnsFamily quad9[] = {
+    {false, L"9.9.9.9,149.112.112.112"},
+    {true, L"2620:fe::fe,2620:fe::9"},
 };
 
 // Finds the first answer for discord.com outside Cloudflare, or returns false
@@ -143,14 +143,14 @@ static bool set_servers(GUID guid, const DnsFamily *family, bool encrypt)
     return SetInterfaceDnsSettings(guid, &plain) == NO_ERROR;
 }
 
-static bool use_cloudflare(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
+static bool use_quad9(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
 {
     bool ok = true;
-    for (size_t i = 0; i < sizeof cloudflare / sizeof cloudflare[0]; ++i) {
-        ok = set_servers(guid, &cloudflare[i], true) && ok;
+    for (size_t i = 0; i < sizeof quad9 / sizeof quad9[0]; ++i) {
+        ok = set_servers(guid, &quad9[i], true) && ok;
     }
     printf("  %ls: %s\n", adapter->FriendlyName,
-           ok ? "now uses Cloudflare DNS" : "could not be changed");
+           ok ? "now uses Quad9 DNS" : "could not be changed");
     return ok;
 }
 
@@ -185,7 +185,7 @@ void offer_dns_fix(void)
         puts("Turn on secure DNS (DNS over HTTPS) to reach Discord.");
         return;
     }
-    fputs("Switch your network adapters to Cloudflare DNS (1.1.1.1) with DNS over\n"
+    fputs("Switch your network adapters to Quad9 DNS (9.9.9.9) with DNS over\n"
           "HTTPS? Run nopeDPI --restore-dns to undo. [y/N] ",
           stdout);
     fflush(stdout);
@@ -194,10 +194,10 @@ void offer_dns_fix(void)
         puts("DNS left unchanged.");
         return;
     }
-    const bool ok = for_each_connected_adapter(use_cloudflare);
+    const bool ok = for_each_connected_adapter(use_quad9);
     flush_dns_cache();
     if (ok && !find_fake_answer(fake)) {
-        puts("discord.com now resolves to Cloudflare. Restart your browser and Discord.");
+        puts("discord.com now resolves correctly. Restart your browser and Discord.");
     } else if (ok) {
         printf("discord.com still resolves to %s. Check your router or VPN settings.\n", fake);
     }
