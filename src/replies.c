@@ -1,46 +1,143 @@
-#include <stdio.h>
-
-#include "divert.h"
-#include "filter.h"
-#include "packet.h"
 #include "replies.h"
 
-enum { MAX_WATCHES = 256, WATCH_TIME_MS = 30000 };
+#include <stdio.h>
+#include <string.h>
+
+#include "filter.h"
+#include "packet.h"
+
+enum {
+    MAX_WATCHES = 256,
+    WATCH_TIME_MS = 30000,
+    ANSWER_TIME_MS = 4000, // A ServerHello later than this counts as blocked.
+    MAX_ROUTES = 512,
+    ROUTE_TIME_MS = 600000
+};
 
 typedef struct {
     Flow connection;
+    ULONGLONG sent;
     ULONGLONG expires;
-    bool saw_hello;
-    bool saw_reset;
+    Method method;
+    bool answered; // A ServerHello arrived.
+    bool blocked;  // Already reported.
+    char hostname[254];
 } Watch;
+
+// The TTL of the last SYN-ACK from one server address.
+typedef struct {
+    bool ipv6;
+    uint32_t address[4];
+    uint8_t reply_ttl;
+    ULONGLONG expires;
+} Route;
 
 static HANDLE receiver;
 static HANDLE worker;
-static SRWLOCK watches_lock = SRWLOCK_INIT;
+static SRWLOCK lock = SRWLOCK_INIT;
 static Watch watches[MAX_WATCHES];
+static Route routes[MAX_ROUTES];
 static unsigned long long server_hellos;
-static unsigned long long resets;
+static unsigned long long blocked;
 
-void watch_reply(const PacketInfo *info)
+void watch_handshake(const PacketInfo *info, const char *hostname, Method method)
 {
     const Flow connection = packet_flow(info, true);
 
-    AcquireSRWLockExclusive(&watches_lock);
+    AcquireSRWLockExclusive(&lock);
     const ULONGLONG now = GetTickCount64();
-    Watch *oldest = &watches[0];
+    Watch *slot = &watches[0];
     for (size_t i = 0; i < MAX_WATCHES; ++i) {
         Watch *watch = &watches[i];
         if (watch->expires > now && same_flow(&watch->connection, &connection)) {
-            watch->expires = now + WATCH_TIME_MS;
-            ReleaseSRWLockExclusive(&watches_lock);
-            return;
+            slot = NULL; // A retransmission keeps the first send time.
+            break;
         }
-        if (watch->expires < oldest->expires) {
-            oldest = watch;
+        if (watch->expires < slot->expires) {
+            slot = watch;
         }
     }
-    *oldest = (Watch){connection, now + WATCH_TIME_MS, false, false};
-    ReleaseSRWLockExclusive(&watches_lock);
+    if (slot) {
+        *slot = (Watch){connection, now, now + WATCH_TIME_MS, method, false, false, ""};
+        strcpy(slot->hostname, hostname);
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+static void report_blocked(const Watch *watch, const char *reason)
+{
+    Method next;
+    switch (escalate_site(watch->hostname, watch->method, &next)) {
+    case SITE_ESCALATED:
+        printf("%s: %s with %s. Using %s for this site from now on.\n", watch->hostname,
+               reason, method_name(watch->method), method_name(next));
+        break;
+    case SITE_EXHAUSTED:
+        printf("%s: %s with every method. The network may block its address, or\n"
+               "  DNS may send it to a block page.\n",
+               watch->hostname, reason);
+        break;
+    case SITE_UNCHANGED:
+        return;
+    }
+    fflush(stdout);
+}
+
+void report_timeouts(void)
+{
+    Watch late[8];
+    size_t count = 0;
+    AcquireSRWLockExclusive(&lock);
+    const ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < MAX_WATCHES && count < sizeof late / sizeof late[0]; ++i) {
+        Watch *watch = &watches[i];
+        if (watch->expires > now && !watch->answered && !watch->blocked &&
+            now - watch->sent > ANSWER_TIME_MS) {
+            watch->blocked = true;
+            ++blocked;
+            late[count++] = *watch;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    for (size_t i = 0; i < count; ++i) {
+        report_blocked(&late[i], "no answer");
+    }
+}
+
+uint8_t decoy_ttl(const PacketInfo *info)
+{
+    uint8_t ttl = 0;
+    AcquireSRWLockShared(&lock);
+    const ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < MAX_ROUTES; ++i) {
+        const Route *route = &routes[i];
+        if (route->expires > now && route->ipv6 == info->ipv6 &&
+            memcmp(route->address, info->destination, sizeof route->address) == 0) {
+            ttl = ttl_short_of_server(route->reply_ttl);
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&lock);
+    return ttl;
+}
+
+// Call with the lock held.
+static void record_route(const PacketInfo *reply, ULONGLONG now)
+{
+    Route *slot = &routes[0];
+    for (size_t i = 0; i < MAX_ROUTES; ++i) {
+        Route *route = &routes[i];
+        if (route->ipv6 == reply->ipv6 &&
+            memcmp(route->address, reply->source, sizeof route->address) == 0) {
+            slot = route;
+            break;
+        }
+        if (route->expires < slot->expires) {
+            slot = route;
+        }
+    }
+    *slot = (Route){reply->ipv6, {0}, reply->ttl, now + ROUTE_TIME_MS};
+    memcpy(slot->address, reply->source, sizeof slot->address);
 }
 
 static DWORD WINAPI receive_replies(void *context)
@@ -54,25 +151,34 @@ static DWORD WINAPI receive_replies(void *context)
             continue;
         }
         const Flow connection = packet_flow(&info, false);
-        const bool reset = info.reset;
+        Watch reset_watch;
+        bool reset_blocked = false;
 
-        AcquireSRWLockExclusive(&watches_lock);
+        AcquireSRWLockExclusive(&lock);
         const ULONGLONG now = GetTickCount64();
-        for (size_t i = 0; i < MAX_WATCHES; ++i) {
+        if (info.syn) {
+            record_route(&info, now);
+        }
+        for (size_t i = 0; i < MAX_WATCHES && !info.syn; ++i) {
             Watch *watch = &watches[i];
             if (watch->expires <= now || !same_flow(&watch->connection, &connection)) {
                 continue;
             }
-            if (reset && !watch->saw_reset) {
-                ++resets;
-                watch->saw_reset = true;
-            } else if (!reset && !watch->saw_hello) {
+            if (!info.reset && !watch->answered) {
+                watch->answered = true;
                 ++server_hellos;
-                watch->saw_hello = true;
+            } else if (info.reset && !watch->answered && !watch->blocked) {
+                watch->blocked = true;
+                ++blocked;
+                reset_watch = *watch;
+                reset_blocked = true;
             }
             break;
         }
-        ReleaseSRWLockExclusive(&watches_lock);
+        ReleaseSRWLockExclusive(&lock);
+        if (reset_blocked) {
+            report_blocked(&reset_watch, "reset");
+        }
     }
     return GetLastError();
 }
@@ -110,8 +216,8 @@ int stop_reply_capture(void)
         WinDivertClose(receiver);
     }
 
-    printf("Tracked connections with inbound TLS ServerHello: %llu\n"
-           "Tracked connections with inbound TCP reset: %llu\n", server_hellos, resets);
+    printf("Handshakes answered with a TLS ServerHello: %llu\n"
+           "Handshakes blocked by a reset or no answer: %llu\n", server_hellos, blocked);
     if (shutdown && error != ERROR_NO_DATA) {
         fprintf(stderr, "Inbound capture ended early (Windows error %lu).\n", error);
         return 1;

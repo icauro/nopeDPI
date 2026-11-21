@@ -27,11 +27,12 @@ set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED YES)
 set(CMAKE_C_EXTENSIONS NO)
 add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic>")
-add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN>")
+# The standard C string and file functions are used with checked sizes.
+add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS>")
 add_link_options(-fuse-ld=lld)
 
 # Parsing and console helpers shared by the program and the tests.
-add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c)
+add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c src/sites.c)
 target_include_directories(nopedpi_common PUBLIC src)
 
 add_executable(nopeDPI src/main.c src/divert.c src/dns_fix.c src/flows.c src/replies.c
@@ -43,6 +44,7 @@ add_custom_command(TARGET nopeDPI POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${WINDIVERT_ROOT}/x64/WinDivert.dll"
         "${WINDIVERT_ROOT}/x64/WinDivert64.sys"
+        "${CMAKE_SOURCE_DIR}/src/presets.txt"
         "$<TARGET_FILE_DIR:nopeDPI>"
     VERBATIM
 )

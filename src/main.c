@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "console.h"
 #include "divert.h"
@@ -11,14 +12,27 @@
 #include "owner.h"
 #include "packet.h"
 #include "replies.h"
+#include "sites.h"
 
 enum { UDP_DECOYS = 6 };
 
 typedef struct {
-    bool block_quic; // Drop outbound UDP 443 so browsers fall back to TCP.
-    bool udp_decoys; // Send junk datagrams before voice and video calls.
-    Decoy decoy;     // Fake ClientHello sent before each real one.
+    bool block_quic;   // Drop outbound UDP 443 so browsers fall back to TCP.
+    bool udp_decoys;   // Send junk datagrams before voice and video calls.
+    uint8_t fixed_ttl; // Decoy TTL for every server, or 0 to use the hop count.
+    bool fixed;        // Use one method for every site.
+    Method method;
 } Options;
+
+// A ClientHello whose hostname is in split.hostname.
+typedef struct {
+    uint8_t *first; // Starts the ClientHello; decoys copy its headers.
+    size_t first_size;
+    const WINDIVERT_ADDRESS *first_address;
+    bool send_first; // first is held back and goes out before the packet.
+    bool split;      // The packet is cut in split.
+    const Owner *owner;
+} Hello;
 
 static HANDLE divert;
 static SRWLOCK divert_lock = SRWLOCK_INIT;
@@ -43,25 +57,93 @@ static BOOL WINAPI stop_capture(DWORD event)
     return stopped;
 }
 
-static void log_handshake(const Owner *owner, const char *hostname, const char *action)
+static void log_handshake(const Owner *owner, const char *hostname, Method method,
+                          const char *action)
 {
     // IPv6 addresses go in brackets so the port stays readable.
-    printf("%s (PID %" PRIu32 ") -> %s%s%s:443%s%s [%s]\n",
+    printf("%s (PID %" PRIu32 ") -> %s%s%s:443 %s [%s: %s]\n",
            owner->exe[0] ? owner->exe : "unknown process", owner->pid,
            owner->ipv6 ? "[" : "", owner->destination[0] ? owner->destination : "unknown",
-           owner->ipv6 ? "]" : "", hostname[0] ? " " : "", hostname, action);
+           owner->ipv6 ? "]" : "", hostname, method_name(method), action);
     fflush(stdout);
 }
 
 // Decoys only confuse the censor, so a failed send changes nothing.
-static void send_decoy(const uint8_t *packet, size_t size, const WINDIVERT_ADDRESS *address,
-                       Decoy decoy)
+static void send_decoy(const Hello *hello, Decoy decoy)
 {
     uint8_t fake[1024];
-    const size_t fake_size = make_decoy(packet, size, decoy, fake);
+    const size_t fake_size = make_decoy(hello->first, hello->first_size, decoy, fake);
     if (fake_size) {
-        send_packet(divert, fake, fake_size, address, decoy.mode == DECOY_BADSUM);
+        send_packet(divert, fake, fake_size, hello->first_address, decoy.mode == DECOY_BADSUM);
     }
+}
+
+// Sends the decoys the method calls for and describes them in note.
+static void send_decoys(const Hello *hello, const PacketInfo *info, Method method,
+                        Options options, char *note, size_t note_size)
+{
+    note[0] = '\0';
+    if (method == METHOD_SPLIT) {
+        return;
+    }
+    const uint8_t ttl = options.fixed_ttl ? options.fixed_ttl : decoy_ttl(info);
+    if (ttl) {
+        send_decoy(hello, (Decoy){DECOY_TTL, ttl});
+    }
+    if (method == METHOD_TTL && ttl) {
+        snprintf(note, note_size, ", TTL %u decoy", ttl);
+        return;
+    }
+    // Without a hop count, a bad checksum keeps the decoy from the server.
+    send_decoy(hello, (Decoy){DECOY_BADSUM, 0});
+    if (method == METHOD_TTL) {
+        snprintf(note, note_size, ", bad-checksum decoy (hop count unknown)");
+        return;
+    }
+    send_decoy(hello, (Decoy){DECOY_BADSEQ, 0});
+    if (ttl) {
+        snprintf(note, note_size, ", TTL %u, bad-checksum and bad-sequence decoys", ttl);
+    } else {
+        snprintf(note, note_size, ", bad-checksum and bad-sequence decoys");
+    }
+}
+
+// Sends a ClientHello the way its site needs and watches for the answer.
+// Returns false when the packet could not be sent.
+static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
+                       const WINDIVERT_ADDRESS *address, const Hello *hello, Options options)
+{
+    const Method method = site_method(split.hostname);
+    char decoys[96];
+    send_decoys(hello, info, method, options, decoys, sizeof decoys);
+    if (hello->send_first &&
+        !send_packet(divert, hello->first, hello->first_size, hello->first_address, false)) {
+        return false;
+    }
+    // Disorder sends the second half first, which the server reassembles.
+    const bool reverse = method == METHOD_DISORDER;
+    uint8_t *const halves[2] = {reverse ? split.second : split.first,
+                                reverse ? split.first : split.second};
+    const size_t sizes[2] = {reverse ? split.second_size : split.first_size,
+                             reverse ? split.first_size : split.second_size};
+    const bool sent_split = hello->split &&
+                            send_packet(divert, halves[0], sizes[0], address, false) &&
+                            send_packet(divert, halves[1], sizes[1], address, false);
+    // Also recover with the original if either split send fails. TCP
+    // tolerates the duplicate bytes.
+    if (!sent_split && !send_packet(divert, packet, size, address, false)) {
+        return false;
+    }
+    if (sent_split) {
+        ++split_count;
+    }
+    watch_handshake(info, split.hostname, method);
+    char action[128];
+    snprintf(action, sizeof action, "%s%s",
+             !sent_split ? "not split" : reverse ? "split, second half first" : "split",
+             decoys);
+    log_handshake(hello->owner, split.hostname, method, action);
+    return true;
 }
 
 static void send_udp_decoys(const uint8_t *packet, size_t size, const PacketInfo *info,
@@ -80,70 +162,58 @@ static void send_udp_decoys(const uint8_t *packet, size_t size, const PacketInfo
     fflush(stdout);
 }
 
-// Forwards one HTTPS packet, splitting or preceding it with a decoy when it
-// carries a ClientHello. Returns false when the packet could not be sent.
+// Forwards one HTTPS packet. A ClientHello goes out split, with decoys when
+// its site needs them. Returns false when the packet could not be sent.
 static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
                           const WINDIVERT_ADDRESS *address, Options options)
 {
-    Owner owner = {0};
-    const char *hostname = "";
-    bool use_split = false;
-    bool decoy = false;
-    bool log = false;
-
     HelloContinuation next;
+    if (continue_hello(packet, size, info, &split, &next)) {
+        if (next.found) {
+            const Hello hello = {next.first,      next.first_size, next.first_address,
+                                 next.send_first, next.split,      &next.owner};
+            return send_hello(packet, size, info, address, &hello, options);
+        }
+        if (next.send_first &&
+            !send_packet(divert, next.first, next.first_size, next.first_address, false)) {
+            return false;
+        }
+        return send_packet(divert, packet, size, address, false);
+    }
+
     size_t offset;
     size_t length;
-    if (continue_hello(packet, size, info, &split, &next)) {
-        owner = next.owner;
-        use_split = next.split;
-        log = next.found;
-        hostname = next.found ? split.hostname : "";
-    } else {
-        const HelloStatus status = find_hello_name(info->payload, info->payload_size,
-                                                   &offset, &length);
-        if (status != HELLO_INVALID && https_payload_offset(packet, size)) {
-            owner = find_owner(info);
-            if (status == HELLO_INCOMPLETE) {
-                track_hello(info, &owner);
-                decoy = true;
-            } else {
-                use_split = split_hello(packet, size, &split);
-                decoy = use_split;
-                log = use_split;
-                hostname = use_split ? split.hostname : "";
-            }
-        }
+    const HelloStatus status =
+        find_hello_name(info->payload, info->payload_size, &offset, &length);
+    if (status == HELLO_INVALID || !https_payload_offset(packet, size)) {
+        return send_packet(divert, packet, size, address, false);
     }
-
-    if (log) {
-        watch_reply(info);
+    // New handshakes are a good moment to judge the ones still unanswered.
+    report_timeouts();
+    const Owner owner = find_owner(info);
+    if (status == HELLO_INCOMPLETE) {
+        return track_hello(packet, size, info, &owner, address) ||
+               send_packet(divert, packet, size, address, false);
     }
-    if (decoy) {
-        send_decoy(packet, size, address, options.decoy);
+    if (!split_hello(packet, size, &split)) {
+        return send_packet(divert, packet, size, address, false);
     }
-    const bool sent_split =
-        use_split && send_packet(divert, split.first, split.first_size, address, false) &&
-        send_packet(divert, split.second, split.second_size, address, false);
-    if (sent_split) {
-        ++split_count;
-    }
-    // Also recover with the original if either split send fails. TCP
-    // tolerates the duplicate prefix if the first segment was sent.
-    if (!sent_split && !send_packet(divert, packet, size, address, false)) {
-        return false;
-    }
-    if (log) {
-        log_handshake(&owner, hostname, sent_split ? "split" : "forwarded unchanged");
-    }
-    return true;
+    const Hello hello = {packet, size, address, false, true, &owner};
+    return send_hello(packet, size, info, address, &hello, options);
 }
 
-static void describe_options(Options options)
+static void describe_options(Options options, size_t known_sites)
 {
-    static const char *const decoys[] = {"no decoys", "bad-sequence decoys",
-                                         "bad-checksum decoys", "low-TTL decoys"};
-    printf("Splitting TLS handshakes with %s", decoys[options.decoy.mode]);
+    if (options.fixed) {
+        printf("Using %s for every site", method_name(options.method));
+    } else {
+        printf("Splitting every TLS handshake and moving blocked sites to stronger\n"
+               "methods (%zu sites known)",
+               known_sites);
+    }
+    if (options.fixed_ttl) {
+        printf(", decoy TTL %u", options.fixed_ttl);
+    }
     if (options.udp_decoys) {
         printf(", UDP call decoys");
     }
@@ -152,6 +222,23 @@ static void describe_options(Options options)
     }
     puts(". Press Ctrl+C to stop.");
     fflush(stdout);
+}
+
+// Loads presets.txt and learned.txt from the program's folder.
+static size_t load_site_lists(void)
+{
+    wchar_t presets[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(NULL, presets, MAX_PATH);
+    wchar_t *slash = length && length < MAX_PATH - 16 ? wcsrchr(presets, L'\\') : NULL;
+    if (!slash) {
+        return 0;
+    }
+    slash[1] = L'\0';
+    wchar_t learned[MAX_PATH];
+    wcscpy(learned, presets);
+    wcscat(presets, L"presets.txt");
+    wcscat(learned, L"learned.txt");
+    return load_sites(presets, learned);
 }
 
 static int capture_packets(Options options)
@@ -184,7 +271,10 @@ static int capture_packets(Options options)
         return 1;
     }
 
-    describe_options(options);
+    describe_options(options, load_site_lists());
+    if (options.fixed) {
+        fix_method(options.method);
+    }
     static uint8_t packet[PACKET_MAX];
     int result = 0;
     for (;;) {
@@ -256,24 +346,14 @@ static int run(Options options)
     return result;
 }
 
-static bool parse_decoy(const char *mode, Decoy *decoy)
+static bool parse_ttl(const char *text, uint8_t *ttl)
 {
-    if (strcmp(mode, "off") == 0) {
-        *decoy = (Decoy){DECOY_OFF, 0};
-    } else if (strcmp(mode, "badseq") == 0) {
-        *decoy = (Decoy){DECOY_BADSEQ, 0};
-    } else if (strcmp(mode, "badsum") == 0) {
-        *decoy = (Decoy){DECOY_BADSUM, 0};
-    } else if (strncmp(mode, "ttl=", 4) == 0) {
-        char *end;
-        const unsigned long ttl = strtoul(mode + 4, &end, 10);
-        if (*end || ttl < 1 || ttl > 64) {
-            return false;
-        }
-        *decoy = (Decoy){DECOY_TTL, (uint8_t)ttl};
-    } else {
+    char *end;
+    const unsigned long value = strtoul(text, &end, 10);
+    if (end == text || *end || value < 1 || value > 64) {
         return false;
     }
+    *ttl = (uint8_t)value;
     return true;
 }
 
@@ -283,18 +363,21 @@ int main(int argc, char **argv)
         return restore_dns() ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Usage: nopeDPI [run] [--decoy=MODE] [--no-udp-decoys] [--allow-quic]\n"
+        puts("Usage: nopeDPI [run] [--method=NAME] [--ttl=N] [--no-udp-decoys]\n"
+             "               [--allow-quic]\n"
              "       nopeDPI --restore-dns\n"
              "       nopeDPI --help\n"
-             "  --restore-dns    undo the DNS switch nopeDPI offers when discord.com\n"
-             "                   resolves to a block page\n"
-             "  --decoy=MODE     fake ClientHello before the real one: badseq (default),\n"
-             "                   badsum, ttl=N (expires after N hops), or off\n"
+             "  --method=NAME    use one method for every site instead of learning:\n"
+             "                   split, ttl, fake, or disorder\n"
+             "  --ttl=N          send TTL decoys that expire after N hops instead of\n"
+             "                   measuring the hop count to each server\n"
              "  --no-udp-decoys  do not send junk before voice and WebRTC calls\n"
-             "  --allow-quic     keep QUIC (HTTP/3 over UDP 443) instead of blocking it");
+             "  --allow-quic     keep QUIC (HTTP/3 over UDP 443) instead of blocking it\n"
+             "  --restore-dns    undo the DNS switch nopeDPI offers when DNS answers\n"
+             "                   look faked");
         return 0;
     }
-    Options options = {true, true, {DECOY_BADSEQ, 0}};
+    Options options = {.block_quic = true, .udp_decoys = true};
     for (int i = 1; i < argc; ++i) {
         if (i == 1 && strcmp(argv[i], "run") == 0) {
             continue;
@@ -303,8 +386,11 @@ int main(int argc, char **argv)
             options.block_quic = false;
         } else if (strcmp(argv[i], "--no-udp-decoys") == 0) {
             options.udp_decoys = false;
-        } else if (strncmp(argv[i], "--decoy=", 8) != 0 ||
-                   !parse_decoy(argv[i] + 8, &options.decoy)) {
+        } else if (strncmp(argv[i], "--method=", 9) == 0 &&
+                   parse_method(argv[i] + 9, &options.method)) {
+            options.fixed = true;
+        } else if (strncmp(argv[i], "--ttl=", 6) != 0 ||
+                   !parse_ttl(argv[i] + 6, &options.fixed_ttl)) {
             fputs("Use nopeDPI --help for usage.\n", stderr);
             return 2;
         }

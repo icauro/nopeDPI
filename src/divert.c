@@ -26,10 +26,12 @@ bool parse_packet(const uint8_t *packet, size_t size, PacketInfo *result)
         result->source[0] = ip->SrcAddr;
         result->destination[0] = ip->DstAddr;
     }
+    result->ttl = ipv6 ? ipv6->HopLimit : ip->TTL;
     if (tcp) {
         result->source_port = tcp->SrcPort;
         result->destination_port = tcp->DstPort;
         result->reset = tcp->Rst;
+        result->syn = tcp->Syn;
         result->sequence = WinDivertHelperNtohl(tcp->SeqNum);
     } else {
         result->udp = true;

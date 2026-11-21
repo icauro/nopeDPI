@@ -49,26 +49,40 @@ You can also run it from an elevated terminal.
 .\.builds\clang\nopeDPI.exe run
 ```
 
-Open a blocked site or Discord, in its app or a browser, and try a fresh
-connection.
+Open a blocked site, in its app or a browser, and try a fresh connection.
 An unauthenticated browser check is to open
 `https://discord.com/api/v10/gateway`. The console shows the process, remote
-address, and hostname for each handshake and whether it was split. Use
-Ctrl+C to stop and see how many handshakes were split and how many tracked
-connections returned an inbound TLS ServerHello or TCP reset. Compare the
-same check with the tool stopped and running on the affected connection.
+address, hostname, and method for each handshake. Use Ctrl+C to stop and
+see how many handshakes were split, answered with a TLS ServerHello, or
+blocked.
 
-Before each handshake it handles, nopeDPI sends a decoy: a ClientHello for
-`www.microsoft.com` that the server never accepts. Censors that read it may
-let the real handshake through. Choose how the decoy is kept from the
-server with `--decoy=MODE`:
+### How nopeDPI picks a method
 
-| Mode | The decoy | When to use |
-| --- | --- | --- |
-| `badseq` (default) | Has sequence numbers outside the TCP window | Safe on any network |
-| `badsum` | Has a wrong TCP checksum | When `badseq` does not help |
-| `ttl=N` | Expires after N network hops | Strongest, but N must be below the hop count to the server, or connections break |
-| `off` | Is not sent | To split only |
+Every handshake is split inside its hostname. nopeDPI then watches for the
+server's ServerHello. A TCP reset before it, or no answer within 4 seconds,
+marks the handshake as blocked, and that site moves to the next method:
+
+| Method | What goes out |
+| --- | --- |
+| `split` | The ClientHello in two pieces |
+| `ttl` | A decoy ClientHello for `www.microsoft.com` that expires one hop before the server, then the split. Without a hop count, the decoy gets a wrong TCP checksum instead |
+| `fake` | Decoys with a short TTL, a wrong checksum, and sequence numbers outside the TCP window, then the split |
+| `disorder` | Every decoy, then the second piece before the first |
+
+nopeDPI measures the hop count to each server from the TTL of its SYN-ACK,
+so TTL decoys need no setup. Retry the site after a block message; the
+next connection uses the stronger method.
+
+A site is the name its owner registered, such as `example.com` for
+`cdn.example.com`. `presets.txt` next to the executable lists sites known
+to need more than a split, so they work on the first try. nopeDPI saves
+what it learns to `learned.txt` in the same folder, which wins over the
+presets. Both use `site method` lines. An entry covers the site and its
+subdomains, and the longest match wins. Delete a line from `learned.txt` to
+start that site over.
+
+Add `--method=NAME` to use one method for every site without learning, and
+`--ttl=N` to send TTL decoys that expire after N hops instead of measuring.
 
 When a call starts, nopeDPI sends six zeroed UDP datagrams ahead of the
 first Discord voice packet (its IP discovery request) and ahead of the

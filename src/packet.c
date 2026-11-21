@@ -279,6 +279,14 @@ size_t make_decoy(const uint8_t *packet, size_t size, Decoy decoy, uint8_t *outp
     return decoy_size;
 }
 
+uint8_t ttl_short_of_server(uint8_t reply_ttl)
+{
+    // Servers start at 64, 128 or 255, and each router takes one off.
+    const unsigned initial = reply_ttl <= 64 ? 64 : reply_ttl <= 128 ? 128 : 255;
+    const unsigned routers = initial - reply_ttl;
+    return routers >= 2 ? (uint8_t)(routers - 1) : 0;
+}
+
 size_t make_udp_decoy(const uint8_t *packet, size_t size, uint8_t *output)
 {
     enum { DECOY_PAYLOAD_SIZE = 64 };

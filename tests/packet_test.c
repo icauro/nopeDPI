@@ -7,9 +7,11 @@
 #include "flows.h"
 #include "hostname.h"
 #include "packet.h"
+#include "sites.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -83,6 +85,70 @@ static size_t to_ipv6(uint8_t *packet, size_t size)
     return size + 20;
 }
 
+static int test_sites(void)
+{
+    char key[254];
+    site_key("cdn.Example.com", key);
+    CHECK(strcmp(key, "example.com") == 0);
+    site_key("www.example.co.uk", key);
+    CHECK(strcmp(key, "example.co.uk") == 0);
+    site_key("a.b.com.tr", key);
+    CHECK(strcmp(key, "b.com.tr") == 0);
+    site_key("localhost", key);
+    CHECK(strcmp(key, "localhost") == 0);
+    site_key("media.discordapp.net", key);
+    CHECK(strcmp(key, "discordapp.net") == 0);
+
+    Method method;
+    CHECK(parse_method("TTL", &method) && method == METHOD_TTL);
+    CHECK(!parse_method("fast", &method));
+
+    wchar_t folder[MAX_PATH];
+    wchar_t presets[MAX_PATH];
+    wchar_t learned[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH - 40, folder));
+    swprintf(presets, MAX_PATH, L"%lsnopedpi_presets_%lu.txt", folder, GetCurrentProcessId());
+    swprintf(learned, MAX_PATH, L"%lsnopedpi_learned_%lu.txt", folder, GetCurrentProcessId());
+    FILE *file = _wfopen(presets, L"w");
+    CHECK(file);
+    fputs("# comment\nexample.com ttl\nslow.example.com disorder # deep\nbad name\n"
+          "other.org nonsense\n",
+          file);
+    fclose(file);
+    _wremove(learned);
+
+    CHECK(load_sites(presets, learned) == 2);
+    CHECK(site_method("example.com") == METHOD_TTL);
+    CHECK(site_method("www.EXAMPLE.com") == METHOD_TTL);
+    CHECK(site_method("a.slow.example.com") == METHOD_DISORDER);
+    CHECK(site_method("notexample.com") == METHOD_SPLIT);
+    CHECK(site_method("other.org") == METHOD_SPLIT);
+
+    // A blocked site moves on once per method, and is saved.
+    Method next;
+    CHECK(escalate_site("cdn.new.net", METHOD_SPLIT, &next) == SITE_ESCALATED);
+    CHECK(next == METHOD_TTL && site_method("new.net") == METHOD_TTL);
+    CHECK(escalate_site("www.new.net", METHOD_SPLIT, &next) == SITE_UNCHANGED);
+    CHECK(escalate_site("www.example.com", METHOD_TTL, &next) == SITE_ESCALATED);
+    CHECK(next == METHOD_FAKE);
+    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_EXHAUSTED);
+    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_UNCHANGED);
+
+    // The learned file wins over the presets after a reload.
+    CHECK(load_sites(presets, learned) == 3);
+    CHECK(site_method("new.net") == METHOD_TTL);
+    CHECK(site_method("example.com") == METHOD_FAKE);
+    char names[4][254];
+    CHECK(list_sites(names, 4) == 3 && strcmp(names[2], "new.net") == 0);
+
+    fix_method(METHOD_DISORDER);
+    CHECK(site_method("new.net") == METHOD_DISORDER);
+    CHECK(escalate_site("new.net", METHOD_DISORDER, &next) == SITE_UNCHANGED);
+    _wremove(presets);
+    _wremove(learned);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
@@ -117,6 +183,11 @@ int main(int argc, char **argv)
         packet[33] = 0x14; // RST + ACK, without payload.
         write_u16(packet + 2, HEADER_SIZE);
         CHECK(WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
+        packet[33] = 0x12; // SYN-ACK: its TTL gives the hop count.
+        CHECK(WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
+        packet[33] = 0x10; // A bare ACK.
+        CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
+        packet[33] = 0x14;
         write_u16(packet + 20, 80);
         CHECK(!WinDivertHelperEvalFilter(inbound_filter, packet, HEADER_SIZE, &address));
 
@@ -253,14 +324,26 @@ int main(int argc, char **argv)
     PacketInfo info;
     HelloContinuation continuation;
     const Owner owner = {.pid = 42};
+    const WINDIVERT_ADDRESS held_address = {.Outbound = 1};
     CHECK(parse_packet(packet, first_packet, &info));
     CHECK(!continue_hello(packet, first_packet, &info, &split, &continuation));
-    track_hello(&info, &owner);
+    CHECK(track_hello(packet, first_packet, &info, &owner, &held_address));
     CHECK(continue_hello(packet, first_packet, &info, &split, &continuation));
-    CHECK(!continuation.found); // A retransmission of the first packet.
+    // A retransmission of the first packet goes out instead of the held one.
+    CHECK(!continuation.found && !continuation.send_first);
     CHECK(parse_packet(next, next_size, &info));
     CHECK(continue_hello(next, next_size, &info, &split, &continuation));
     CHECK(continuation.found && continuation.split && continuation.owner.pid == 42);
+    CHECK(!continuation.send_first && continuation.first_size == first_packet);
+    // Without a retransmission, the held first packet goes out with the next.
+    CHECK(parse_packet(packet, first_packet, &info));
+    CHECK(track_hello(packet, first_packet, &info, &owner, &held_address));
+    CHECK(parse_packet(next, next_size, &info));
+    CHECK(continue_hello(next, next_size, &info, &split, &continuation));
+    CHECK(continuation.found && continuation.split && continuation.send_first);
+    CHECK(continuation.first_size == first_packet &&
+          memcmp(continuation.first, packet, first_packet) == 0 &&
+          continuation.first_address->Outbound);
     CHECK(strcmp(split.hostname, "discord.com") == 0);
     CHECK(split.first_size + split.second_size == next_size + HEADER_SIZE);
     CHECK(read_u32(split.second + 24) ==
@@ -291,6 +374,11 @@ int main(int argc, char **argv)
     decoy_size = make_decoy(packet, size6, (Decoy){DECOY_TTL, 4}, decoy);
     CHECK(decoy[7] == 4 && read_u16(decoy + 4) == decoy_size - 40);
 
+    // Decoy TTL: one hop short of the server, from the SYN-ACK TTL.
+    CHECK(ttl_short_of_server(58) == 5 && ttl_short_of_server(120) == 7);
+    CHECK(ttl_short_of_server(250) == 4);
+    CHECK(!ttl_short_of_server(64) && !ttl_short_of_server(63));
+
     // UDP decoys keep the addresses and ports, with a zeroed payload, and go
     // out once per flow.
     uint8_t datagram[20 + 8 + 74] = {0x45};
@@ -305,6 +393,10 @@ int main(int argc, char **argv)
     CHECK(parse_packet(datagram, sizeof datagram, &info) && info.udp);
     CHECK(first_udp_packet(&info));
     CHECK(!first_udp_packet(&info));
+
+    if (test_sites()) {
+        return 1;
+    }
 
     size = make_hello(packet, "discord.gg.example.org");
     CHECK(split_hello(packet, size, &split));

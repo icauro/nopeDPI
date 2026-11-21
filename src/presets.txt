@@ -1,0 +1,14 @@
+# Sites known to need more than a plain split on censored networks, with
+# the method nopeDPI starts with for each one and its subdomains:
+#   split     split the ClientHello inside the hostname
+#   ttl       split, after a decoy that expires before the server
+#   fake      split, after decoys of every kind
+#   disorder  every decoy, then the second half before the first
+# Sites missing here start with split and move on when they stay blocked.
+# nopeDPI saves what it learns to learned.txt, which overrides this file.
+discord.com ttl
+discord.gg ttl
+discordapp.com ttl
+discordapp.net ttl
+discord.media ttl
+pastebin.com ttl

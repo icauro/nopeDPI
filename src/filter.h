@@ -15,9 +15,11 @@ static const char https_filter[] = OUTBOUND HTTPS;
 static const char all_voice_filter[] =
     OUTBOUND "(" HTTPS " or " DISCORD_VOICE " or " STUN ")";
 
+// Replies to HTTPS connections: SYN-ACKs for the hop count, then resets and
+// ServerHellos to tell blocked handshakes from working ones.
 static const char inbound_filter[] =
-    "inbound and !loopback and !impostor and tcp.SrcPort == 443 "
-    "and (tcp.Rst or (tcp.Payload[0] == 22 and tcp.Payload[5] == 2))";
+    "inbound and !loopback and !impostor and tcp.SrcPort == 443 and "
+    "((tcp.Syn and tcp.Ack) or tcp.Rst or (tcp.Payload[0] == 22 and tcp.Payload[5] == 2))";
 
 // QUIC (HTTP/3) carries the hostname over UDP, where the TCP split cannot
 // reach it. Dropping it makes browsers fall back to TLS over TCP.

@@ -52,6 +52,9 @@ bool split_hello(const uint8_t *packet, size_t size, PacketSplit *split);
 // Writes a fake ClientHello for an unblocked site, with the headers of an
 // outbound HTTPS packet. Returns its size, or zero.
 size_t make_decoy(const uint8_t *packet, size_t size, Decoy decoy, uint8_t *output);
+// Returns a decoy TTL that dies one router short of a server whose reply
+// arrived with this TTL, or zero when the server is too close.
+uint8_t ttl_short_of_server(uint8_t reply_ttl);
 // Writes a UDP datagram with the headers of the given one and a zeroed
 // payload. Returns its size, or zero.
 size_t make_udp_decoy(const uint8_t *packet, size_t size, uint8_t *output);
