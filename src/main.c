@@ -39,6 +39,7 @@ static SRWLOCK divert_lock = SRWLOCK_INIT;
 static volatile LONG draining;
 static PacketSplit split;
 static unsigned long long split_count;
+static size_t known_sites;
 
 static BOOL WINAPI stop_capture(DWORD event)
 {
@@ -202,7 +203,7 @@ static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
     return send_hello(packet, size, info, address, &hello, options);
 }
 
-static void describe_options(Options options, size_t known_sites)
+static void describe_options(Options options)
 {
     if (options.fixed) {
         printf("Using %s for every site", method_name(options.method));
@@ -271,7 +272,7 @@ static int capture_packets(Options options)
         return 1;
     }
 
-    describe_options(options, load_site_lists());
+    describe_options(options);
     if (options.fixed) {
         fix_method(options.method);
     }
@@ -359,13 +360,16 @@ static bool parse_ttl(const char *text, uint8_t *ttl)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--fix-dns") == 0) {
+        return fix_dns() ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--restore-dns") == 0) {
         return restore_dns() ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         puts("Usage: nopeDPI [run] [--method=NAME] [--ttl=N] [--no-udp-decoys]\n"
              "               [--allow-quic]\n"
-             "       nopeDPI --restore-dns\n"
+             "       nopeDPI --fix-dns | --restore-dns\n"
              "       nopeDPI --help\n"
              "  --method=NAME    use one method for every site instead of learning:\n"
              "                   split, ttl, fake, or disorder\n"
@@ -373,8 +377,9 @@ int main(int argc, char **argv)
              "                   measuring the hop count to each server\n"
              "  --no-udp-decoys  do not send junk before voice and WebRTC calls\n"
              "  --allow-quic     keep QUIC (HTTP/3 over UDP 443) instead of blocking it\n"
-             "  --restore-dns    undo the DNS switch nopeDPI offers when DNS answers\n"
-             "                   look faked");
+             "  --fix-dns        switch connected adapters to Quad9 DNS over HTTPS,\n"
+             "                   which nopeDPI offers when DNS answers look faked\n"
+             "  --restore-dns    go back to the DNS servers the network assigns");
         return 0;
     }
     Options options = {.block_quic = true, .udp_decoys = true};
@@ -395,6 +400,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    known_sites = load_site_lists();
     offer_dns_fix();
     const int result = run(options);
     if (argc == 1) {

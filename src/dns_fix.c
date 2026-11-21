@@ -11,7 +11,8 @@
 #include <string.h>
 
 #include "divert.h"
-#include "hostname.h"
+#include "doh.h"
+#include "sites.h"
 
 typedef struct {
     bool ipv6;
@@ -23,39 +24,124 @@ static const DnsFamily quad9[] = {
     {true, L"2620:fe::fe,2620:fe::9"},
 };
 
-// Finds the first answer for discord.com outside Cloudflare, or returns false
-// when every answer is a Cloudflare address.
-static bool find_fake_answer(char text[46])
+enum { MAX_ADDRESSES = 16, MAX_CHECKS = 16 };
+
+typedef struct {
+    char hostname[254];
+    size_t system_count;
+    size_t doh_count;
+    IpAddress system[MAX_ADDRESSES]; // From the DNS servers Windows uses.
+    IpAddress doh[MAX_ADDRESSES];    // From Quad9 over HTTPS.
+} DnsCheck;
+
+static size_t system_resolve(const char *hostname, IpAddress *addresses, size_t capacity)
 {
     static const WORD types[] = {DNS_TYPE_A, DNS_TYPE_AAAA};
+    size_t found = 0;
     for (size_t t = 0; t < sizeof types / sizeof types[0]; ++t) {
         PDNS_RECORD records = NULL;
-        if (DnsQuery_W(L"discord.com", types[t], DNS_QUERY_BYPASS_CACHE, NULL, &records,
-                       NULL) != ERROR_SUCCESS) {
+        if (DnsQuery_A(hostname, types[t], DNS_QUERY_BYPASS_CACHE, NULL, &records, NULL) !=
+            ERROR_SUCCESS) {
             continue;
         }
-        bool fake = false;
-        for (PDNS_RECORD record = records; record && !fake; record = record->pNext) {
-            uint32_t address[4] = {0};
-            if (record->wType == DNS_TYPE_A) {
-                address[0] = record->Data.A.IpAddress;
-            } else if (record->wType == DNS_TYPE_AAAA) {
-                memcpy(address, &record->Data.AAAA.Ip6Address, sizeof address);
-            } else {
-                continue;
-            }
-            const bool ipv6 = record->wType == DNS_TYPE_AAAA;
-            if (!is_cloudflare_address(ipv6, address)) {
-                format_address(ipv6, address, text);
-                fake = true;
+        for (PDNS_RECORD record = records; record && found < capacity;
+             record = record->pNext) {
+            if (record->wType == DNS_TYPE_A && types[t] == DNS_TYPE_A) {
+                addresses[found++] = (IpAddress){false, {record->Data.A.IpAddress}};
+            } else if (record->wType == DNS_TYPE_AAAA && types[t] == DNS_TYPE_AAAA) {
+                addresses[found] = (IpAddress){true, {0}};
+                memcpy(addresses[found++].address, &record->Data.AAAA.Ip6Address, 16);
             }
         }
         DnsRecordListFree(records, DnsFreeRecordList);
-        if (fake) {
-            return true;
+    }
+    return found;
+}
+
+static bool same_network(const IpAddress *a, const IpAddress *b, size_t prefix)
+{
+    return a->ipv6 == b->ipv6 && memcmp(a->address, b->address, prefix) == 0;
+}
+
+// Windows DNS looks faked when encrypted DNS answers and Windows gives no
+// answer or only addresses outside every network that encrypted DNS names.
+// Content networks answer differently by resolver, but within the same
+// networks. Only sites known to be blocked are checked, and nothing changes
+// without asking.
+static bool looks_fake(const DnsCheck *check)
+{
+    if (!check->doh_count) {
+        return false;
+    }
+    for (size_t i = 0; i < check->system_count; ++i) {
+        for (size_t j = 0; j < check->doh_count; ++j) {
+            const IpAddress *answer = &check->system[i];
+            if (same_network(answer, &check->doh[j], answer->ipv6 ? 4 : 2)) {
+                return false;
+            }
         }
     }
-    return false;
+    return true;
+}
+
+static DWORD WINAPI run_check(void *context)
+{
+    DnsCheck *check = context;
+    check->system_count = system_resolve(check->hostname, check->system, MAX_ADDRESSES);
+    check->doh_count = doh_resolve(check->hostname, check->doh, MAX_ADDRESSES);
+    return 0;
+}
+
+static void describe_answers(const IpAddress *addresses, size_t count)
+{
+    if (!count) {
+        fputs("nothing", stdout);
+    }
+    for (size_t i = 0; i < count && i < 3; ++i) {
+        char text[46];
+        format_address(addresses[i].ipv6, addresses[i].address, text);
+        printf("%s%s", i ? ", " : "", text);
+    }
+}
+
+static void describe_check(const DnsCheck *check)
+{
+    printf("  %s: Windows DNS answers ", check->hostname);
+    describe_answers(check->system, check->system_count);
+    fputs(", encrypted DNS answers ", stdout);
+    describe_answers(check->doh, check->doh_count);
+    puts(".");
+}
+
+// Checks the known sites in parallel. Returns how many look faked; those
+// come first in checks.
+static size_t find_fake_answers(DnsCheck *checks, size_t capacity)
+{
+    char names[MAX_CHECKS][254];
+    const size_t count = list_sites(names, capacity < MAX_CHECKS ? capacity : MAX_CHECKS);
+    HANDLE threads[MAX_CHECKS];
+    size_t started = 0;
+    for (size_t i = 0; i < count; ++i) {
+        checks[started] = (DnsCheck){0};
+        strcpy(checks[started].hostname, names[i]);
+        threads[started] = CreateThread(NULL, 0, run_check, &checks[started], 0, NULL);
+        if (threads[started]) {
+            ++started;
+        }
+    }
+    if (started) {
+        WaitForMultipleObjects((DWORD)started, threads, TRUE, INFINITE);
+    }
+    size_t fake = 0;
+    for (size_t i = 0; i < started; ++i) {
+        CloseHandle(threads[i]);
+        if (looks_fake(&checks[i])) {
+            const DnsCheck swap = checks[fake];
+            checks[fake++] = checks[i];
+            checks[i] = swap;
+        }
+    }
+    return fake;
 }
 
 typedef bool (*AdapterAction)(const IP_ADAPTER_ADDRESSES *adapter, GUID guid);
@@ -174,15 +260,18 @@ static bool interactive_console(void)
 
 void offer_dns_fix(void)
 {
-    char fake[46];
-    if (!find_fake_answer(fake)) {
+    DnsCheck checks[MAX_CHECKS];
+    const size_t fake = find_fake_answers(checks, MAX_CHECKS);
+    if (!fake) {
         return;
     }
-    printf("Your DNS answers discord.com with %s, which is not a Discord (Cloudflare)\n"
-           "address. It is probably a block page that no split can get past.\n",
-           fake);
+    puts("Your DNS answers these sites differently from encrypted DNS. The answers\n"
+         "probably lead to a block page that no split can get past:");
+    for (size_t i = 0; i < fake; ++i) {
+        describe_check(&checks[i]);
+    }
     if (!interactive_console()) {
-        puts("Turn on secure DNS (DNS over HTTPS) to reach Discord.");
+        puts("Run nopeDPI --fix-dns, or turn on secure DNS (DNS over HTTPS).");
         return;
     }
     fputs("Switch your network adapters to Quad9 DNS (9.9.9.9) with DNS over\n"
@@ -194,14 +283,23 @@ void offer_dns_fix(void)
         puts("DNS left unchanged.");
         return;
     }
-    const bool ok = for_each_connected_adapter(use_quad9);
-    flush_dns_cache();
-    if (ok && !find_fake_answer(fake)) {
-        puts("discord.com now resolves correctly. Restart your browser and Discord.");
-    } else if (ok) {
-        printf("discord.com still resolves to %s. Check your router or VPN settings.\n", fake);
+    if (fix_dns()) {
+        run_check(&checks[0]);
+        if (looks_fake(&checks[0])) {
+            printf("%s still resolves differently. Check your router or VPN settings.\n",
+                   checks[0].hostname);
+        } else {
+            puts("DNS now answers correctly. Restart your browser and apps.");
+        }
     }
     fflush(stdout);
+}
+
+bool fix_dns(void)
+{
+    const bool ok = for_each_connected_adapter(use_quad9);
+    flush_dns_cache();
+    return ok;
 }
 
 bool restore_dns(void)
@@ -209,4 +307,40 @@ bool restore_dns(void)
     const bool ok = for_each_connected_adapter(use_network_dns);
     flush_dns_cache();
     return ok;
+}
+
+static DWORD WINAPI report_site_dns(void *context)
+{
+    DnsCheck *check = context;
+    run_check(check);
+    if (looks_fake(check)) {
+        printf("%s: Windows DNS answers ", check->hostname);
+        describe_answers(check->system, check->system_count);
+        fputs(", but encrypted DNS answers ", stdout);
+        describe_answers(check->doh, check->doh_count);
+        puts(".\n  DNS probably sends it to a block page. Run nopeDPI --fix-dns to\n"
+             "  switch to Quad9 DNS over HTTPS.");
+    } else if (check->doh_count) {
+        printf("%s: DNS answers match encrypted DNS, so the network may block the\n"
+               "  server's address itself.\n",
+               check->hostname);
+    }
+    fflush(stdout);
+    free(check);
+    return 0;
+}
+
+void check_site_dns(const char *hostname)
+{
+    DnsCheck *check = calloc(1, sizeof *check);
+    if (!check) {
+        return;
+    }
+    strcpy(check->hostname, hostname);
+    HANDLE thread = CreateThread(NULL, 0, report_site_dns, check, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+    } else {
+        free(check);
+    }
 }

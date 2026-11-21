@@ -3,6 +3,7 @@
 
 #include "bytes.h"
 #include "divert.h"
+#include "doh.h"
 #include "filter.h"
 #include "flows.h"
 #include "hostname.h"
@@ -83,6 +84,44 @@ static size_t to_ipv6(uint8_t *packet, size_t size)
     memcpy(ipv6 + 40, packet + 20, size - 20);
     memcpy(packet, ipv6, size + 20);
     return size + 20;
+}
+
+static int test_dns(void)
+{
+    uint8_t query[272];
+    CHECK(!make_dns_query("bad name", DNS_TYPE_IPV4, query));
+    const size_t query_size = make_dns_query("www.example.com", DNS_TYPE_IPV4, query);
+    CHECK(query_size == 12 + 17 + 4 && query[12] == 3 && memcmp(query + 13, "www", 3) == 0);
+    CHECK(read_u16(query + query_size - 4) == DNS_TYPE_IPV4);
+
+    // A response: a CNAME, then two A records, one with a compressed name.
+    uint8_t response[512];
+    memcpy(response, query, query_size);
+    response[2] = 0x81;
+    response[3] = 0x80;
+    write_u16(response + 6, 3);
+    size_t size = query_size;
+    static const uint8_t cname[] = {0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4,
+                                    1,    'e', 0xc0, 16};
+    memcpy(response + size, cname, sizeof cname);
+    size += sizeof cname;
+    for (uint8_t i = 1; i <= 2; ++i) {
+        const uint8_t record[] = {0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 215, i};
+        memcpy(response + size, record, sizeof record);
+        size += sizeof record;
+    }
+    IpAddress addresses[4];
+    CHECK(parse_dns_answer(response, size, query, query_size, addresses, 4) == 2);
+    const uint8_t *first = (const uint8_t *)addresses[0].address;
+    CHECK(!addresses[0].ipv6 && first[0] == 93 && first[3] == 1);
+    CHECK(parse_dns_answer(response, size, query, query_size, addresses, 1) == 1);
+    CHECK(parse_dns_answer(response, size - 1, query, query_size, addresses, 4) == 1);
+    response[3] = 0x83; // NXDOMAIN.
+    CHECK(!parse_dns_answer(response, size, query, query_size, addresses, 4));
+    response[3] = 0x80;
+    response[13] = 'x'; // Another question.
+    CHECK(!parse_dns_answer(response, size, query, query_size, addresses, 4));
+    return 0;
 }
 
 static int test_sites(void)
@@ -405,20 +444,25 @@ int main(int argc, char **argv)
     CHECK(!split_hello(packet, size, &split));
     size = make_hello(packet, "discord.com");
 
-    // Cloudflare ranges.
-    const uint8_t real4[4] = {162, 159, 128, 233};
-    const uint8_t block4[4] = {195, 175, 254, 2};
-    const uint8_t edge4[4] = {104, 23, 255, 255};
-    const uint8_t past4[4] = {104, 32, 0, 0};
-    CHECK(is_cloudflare_address(false, real4) && is_cloudflare_address(false, edge4));
-    CHECK(!is_cloudflare_address(false, block4) && !is_cloudflare_address(false, past4));
-    uint8_t real6[16] = {0x26, 0x06, 0x47, 0x00};
-    uint8_t block6[16] = {0x2a, 0x01, 0x03, 0x58, 0x40, 0x14, 0x0a, 0x00};
-    CHECK(is_cloudflare_address(true, real6) && !is_cloudflare_address(true, block6));
-    real6[0] = 0x2a, real6[1] = 0x06, real6[2] = 0x98, real6[3] = 0xc7;
-    CHECK(is_cloudflare_address(true, real6));
-    real6[3] = 0xc8;
-    CHECK(!is_cloudflare_address(true, real6));
+    // Public addresses.
+    const uint8_t public4[4] = {162, 159, 128, 233};
+    const uint8_t private4[4] = {192, 168, 1, 1};
+    const uint8_t shared4[4] = {100, 100, 0, 1};
+    const uint8_t multicast4[4] = {239, 255, 255, 250};
+    const uint8_t edge4[4] = {172, 32, 0, 1};
+    CHECK(is_public_address(false, public4) && is_public_address(false, edge4));
+    CHECK(!is_public_address(false, private4) && !is_public_address(false, shared4));
+    CHECK(!is_public_address(false, multicast4));
+    uint8_t address6[16] = {0x26, 0x06, 0x47, 0x00};
+    CHECK(is_public_address(true, address6));
+    address6[0] = 0xfe, address6[1] = 0x80;
+    CHECK(!is_public_address(true, address6));
+    address6[0] = 0xff;
+    CHECK(!is_public_address(true, address6));
+
+    if (test_dns()) {
+        return 1;
+    }
     packet[6] = 0x20; // More fragments follow.
     CHECK(!split_hello(packet, size, &split));
     packet[6] = 0x40;

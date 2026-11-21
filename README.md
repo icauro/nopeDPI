@@ -105,11 +105,14 @@ the packet that carries it. A hostname that already crosses a packet
 boundary goes out as it is. IPv6 packets with extension headers are
 forwarded unchanged. nopeDPI sees every outbound HTTPS packet that carries
 data, so very fast uploads may slow slightly while it runs. DNS still uses
-Windows settings, but at startup nopeDPI checks them: when discord.com
-resolves outside Cloudflare, which serves all of Discord, the answer is
-probably faked to point at a block page. nopeDPI then asks before switching
-your connected network adapters to Quad9 DNS (9.9.9.9) with DNS over
-HTTPS. Run `nopeDPI --restore-dns` to go back to your network's DNS.
+Windows settings, and no split helps when DNS sends a site to a block page.
+At startup nopeDPI asks Windows DNS and Quad9 DNS over HTTPS for every site
+in its lists. When Windows gives no answer, or only addresses outside every
+network Quad9 names, the answer is probably faked. nopeDPI then asks before
+switching your connected network adapters to Quad9 DNS (9.9.9.9) with DNS
+over HTTPS. A site that stays blocked with every method gets the same check
+while nopeDPI runs. Run `nopeDPI --fix-dns` to switch without being asked,
+and `nopeDPI --restore-dns` to go back to your network's DNS.
 Encrypted ClientHello (ECH) hides the real hostname
 already, so nopeDPI handles its public outer name like any other.
 

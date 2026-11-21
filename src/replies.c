@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dns_fix.h"
 #include "filter.h"
 #include "packet.h"
 
@@ -73,9 +74,8 @@ static void report_blocked(const Watch *watch, const char *reason)
                reason, method_name(watch->method), method_name(next));
         break;
     case SITE_EXHAUSTED:
-        printf("%s: %s with every method. The network may block its address, or\n"
-               "  DNS may send it to a block page.\n",
-               watch->hostname, reason);
+        printf("%s: %s with every method. Checking its DNS.\n", watch->hostname, reason);
+        check_site_dns(watch->hostname);
         break;
     case SITE_UNCHANGED:
         return;

@@ -32,8 +32,10 @@ add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN;_CRT_SECURE
 add_link_options(-fuse-ld=lld)
 
 # Parsing and console helpers shared by the program and the tests.
-add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c src/sites.c)
+add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c src/sites.c
+    src/doh.c)
 target_include_directories(nopedpi_common PUBLIC src)
+target_link_libraries(nopedpi_common PUBLIC winhttp)
 
 add_executable(nopeDPI src/main.c src/divert.c src/dns_fix.c src/flows.c src/replies.c
     src/owner.c)
