@@ -5,6 +5,7 @@
 
 #include "console.h"
 #include "divert.h"
+#include "dns_fix.h"
 #include "filter.h"
 #include "flows.h"
 #include "hostname.h"
@@ -308,10 +309,16 @@ static bool parse_decoy(const char *mode, Decoy *decoy)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--restore-dns") == 0) {
+        return restore_dns() ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         puts("Usage: nopeDPI [run] [--discord-only] [--decoy=MODE] [--no-udp-decoys]\n"
              "               [--allow-quic]\n"
+             "       nopeDPI --restore-dns\n"
              "       nopeDPI --help\n"
+             "  --restore-dns    undo the DNS switch nopeDPI offers when discord.com\n"
+             "                   resolves to a block page\n"
              "  --discord-only   split only Discord hostnames and Discord.exe traffic\n"
              "  --decoy=MODE     fake ClientHello before the real one: badseq (default),\n"
              "                   badsum, ttl=N (expires after N hops), or off\n"
@@ -336,6 +343,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    offer_dns_fix();
     const int result = run(options);
     if (argc == 1) {
         pause_if_own_console();

@@ -100,9 +100,12 @@ the packet that carries it. A hostname that already crosses a packet
 boundary goes out as it is. IPv6 packets with extension headers are
 forwarded unchanged. nopeDPI sees every outbound HTTPS packet that carries
 data, so very fast uploads may slow slightly while it runs. DNS still uses
-Windows settings. When a Discord site connects to an address outside
-Cloudflare, which serves all of Discord, nopeDPI warns that your DNS is
-probably faked and suggests turning on secure DNS (DNS over HTTPS).
+Windows settings, but at startup nopeDPI checks them: when discord.com
+resolves outside Cloudflare, which serves all of Discord, the answer is
+probably faked to point at a block page. nopeDPI then asks before switching
+your connected network adapters to Cloudflare DNS (1.1.1.1) with DNS over
+HTTPS. Run `nopeDPI --restore-dns` to go back to your network's DNS. It also
+warns when a Discord site connects outside Cloudflare while it runs.
 Encrypted ClientHello (ECH) hides the real hostname
 already, so nopeDPI handles its public outer name like any other. The
 proxy below connects over IPv4 only.

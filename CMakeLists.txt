@@ -34,8 +34,9 @@ add_link_options(-fuse-ld=lld)
 add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c)
 target_include_directories(nopedpi_common PUBLIC src)
 
-add_executable(nopeDPI src/main.c src/divert.c src/flows.c src/replies.c src/owner.c)
-target_link_libraries(nopeDPI PRIVATE nopedpi_common WinDivert iphlpapi)
+add_executable(nopeDPI src/main.c src/divert.c src/dns_fix.c src/flows.c src/replies.c
+    src/owner.c)
+target_link_libraries(nopeDPI PRIVATE nopedpi_common WinDivert iphlpapi dnsapi)
 # WinDivert needs administrator rights, so the embedded manifest asks for them.
 target_link_options(nopeDPI PRIVATE "LINKER:/MANIFESTUAC:level='requireAdministrator'")
 add_custom_command(TARGET nopeDPI POST_BUILD
