@@ -9,6 +9,7 @@
 #include "dns_fix.h"
 #include "filter.h"
 #include "flows.h"
+#include "hostname.h"
 #include "owner.h"
 #include "packet.h"
 #include "replies.h"
@@ -18,7 +19,7 @@ enum { UDP_DECOYS = 6 };
 
 typedef struct {
     bool block_quic;   // Drop outbound UDP 443 so browsers fall back to TCP.
-    bool udp_decoys;   // Send junk datagrams before voice and video calls.
+    bool udp_decoys;   // Send junk datagrams before UDP sessions such as calls.
     uint8_t fixed_ttl; // Decoy TTL for every server, or 0 to use the hop count.
     bool fixed;        // Use one method for every site.
     Method method;
@@ -157,7 +158,7 @@ static void send_udp_decoys(const uint8_t *packet, size_t size, const PacketInfo
     }
     char destination[46];
     format_address(info->ipv6, info->destination, destination);
-    printf("UDP call setup -> %s%s%s:%u [%s]\n", info->ipv6 ? "[" : "", destination,
+    printf("UDP session -> %s%s%s:%u [%s]\n", info->ipv6 ? "[" : "", destination,
            info->ipv6 ? "]" : "", WinDivertHelperNtohs(info->destination_port),
            fake_size ? "decoys sent" : "forwarded unchanged");
     fflush(stdout);
@@ -216,7 +217,7 @@ static void describe_options(Options options)
         printf(", decoy TTL %u", options.fixed_ttl);
     }
     if (options.udp_decoys) {
-        printf(", UDP call decoys");
+        printf(", UDP session decoys");
     }
     if (options.block_quic) {
         printf(", QUIC blocked");
@@ -257,7 +258,7 @@ static int capture_packets(Options options)
         }
         return 1;
     }
-    divert = open_divert(options.udp_decoys ? all_voice_filter : https_filter, 0,
+    divert = open_divert(options.udp_decoys ? session_filter : https_filter, 0,
                          "outbound capture");
     if (divert == INVALID_HANDLE_VALUE || !SetConsoleCtrlHandler(stop_capture, TRUE)) {
         if (divert != INVALID_HANDLE_VALUE) {
@@ -295,7 +296,8 @@ static int capture_packets(Options options)
         if (InterlockedCompareExchange(&draining, 0, 0) || !parse_packet(packet, size, &info)) {
             sent = send_packet(divert, packet, size, &address, false);
         } else if (info.udp) {
-            if (first_udp_packet(&info)) {
+            // Local network peers are past any censor.
+            if (is_public_address(info.ipv6, info.destination) && first_udp_packet(&info)) {
                 send_udp_decoys(packet, size, &info, &address);
             }
             sent = send_packet(divert, packet, size, &address, false);

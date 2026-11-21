@@ -191,7 +191,7 @@ static int test_sites(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-filter") == 0) {
-        const char *const filters[] = {https_filter, all_voice_filter,
+        const char *const filters[] = {https_filter, session_filter,
                                        inbound_filter, quic_filter};
         for (size_t i = 0; i < sizeof filters / sizeof filters[0]; ++i) {
             const char *error = NULL;
@@ -257,7 +257,7 @@ int main(int argc, char **argv)
         write_u16(packet + 2, HEADER_SIZE);
         CHECK(!WinDivertHelperEvalFilter(https_filter, packet, HEADER_SIZE, &address));
 
-        // Calls: the Discord voice IP discovery request and STUN.
+        // UDP sessions: an IP discovery request, STUN, and DTLS.
         uint8_t call[20 + 8 + 74] = {0x45};
         write_u16(call + 2, sizeof call);
         call[8] = 64;
@@ -266,15 +266,25 @@ int main(int argc, char **argv)
         write_u16(call + 24, 8 + 74);
         write_u16(call + 28, 1);
         write_u16(call + 30, 70);
-        CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
         CHECK(!WinDivertHelperEvalFilter(https_filter, call, sizeof call, &address));
         write_u16(call + 30, 71);
-        CHECK(!WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(!WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
         const uint8_t cookie[] = {0x21, 0x12, 0xa4, 0x42};
         memcpy(call + 32, cookie, sizeof cookie);
-        CHECK(WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
+        // A DTLS ClientHello, but not other DTLS handshake messages.
+        memset(call + 28, 0, 74);
+        CHECK(!WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
+        call[28] = 22;
+        call[29] = 0xfe;
+        call[28 + 13] = 1;
+        CHECK(WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
+        call[28 + 13] = 2;
+        CHECK(!WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
+        call[28 + 13] = 1;
         address.Outbound = 0;
-        CHECK(!WinDivertHelperEvalFilter(all_voice_filter, call, sizeof call, &address));
+        CHECK(!WinDivertHelperEvalFilter(session_filter, call, sizeof call, &address));
 
         // IPv6: the same filters match.
         address.IPv6 = 1;

@@ -5,15 +5,18 @@
 #define OUTBOUND "outbound and !loopback and !impostor and "
 // ClientHellos and the packets after them, which may carry the hostname.
 #define HTTPS "(tcp.DstPort == 443 and tcp.PayloadLength > 0)"
-// The IP discovery request that starts a Discord voice connection.
-#define DISCORD_VOICE \
-    "(udp.PayloadLength == 74 and udp.Payload16[0] == 1 and udp.Payload16[1] == 70)"
+// Packets that start a UDP session, which censors classify by its first
+// packets. None of them carry a hostname, so they match any app:
 // STUN, which starts WebRTC calls in browsers and other apps.
 #define STUN "(udp.PayloadLength >= 20 and udp.Payload32[1] == 0x2112A442)"
+// A DTLS ClientHello, which sets up WebRTC media encryption.
+#define DTLS_HELLO     "(udp.PayloadLength > 25 and udp.Payload[0] == 22 and udp.Payload[1] == 0xfe and "     "udp.Payload[13] == 1)"
+// An IP discovery request, which starts voice connections that skip STUN.
+#define IP_DISCOVERY     "(udp.PayloadLength == 74 and udp.Payload16[0] == 1 and udp.Payload16[1] == 70)"
 
 static const char https_filter[] = OUTBOUND HTTPS;
-static const char all_voice_filter[] =
-    OUTBOUND "(" HTTPS " or " DISCORD_VOICE " or " STUN ")";
+static const char session_filter[] =
+    OUTBOUND "(" HTTPS " or " STUN " or " DTLS_HELLO " or " IP_DISCOVERY ")";
 
 // Replies to HTTPS connections: SYN-ACKs for the hop count, then resets and
 // ServerHellos to tell blocked handshakes from working ones.
@@ -27,7 +30,8 @@ static const char quic_filter[] = OUTBOUND "udp.DstPort == 443";
 
 #undef OUTBOUND
 #undef HTTPS
-#undef DISCORD_VOICE
 #undef STUN
+#undef DTLS_HELLO
+#undef IP_DISCOVERY
 
 #endif

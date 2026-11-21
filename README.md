@@ -3,8 +3,9 @@
 nopeDPI is a local anti-DPI tool for Windows 11 x64, written in C17. It
 uses WinDivert to hide the site name in HTTPS handshakes from censoring
 networks, for every program and site. It splits each TLS ClientHello inside
-the hostname, sends a fake ClientHello first that the server never accepts,
-and sends junk ahead of Discord voice and WebRTC calls. The real TLS bytes
+the hostname, notices when a site stays blocked and moves it to stronger
+methods with decoy ClientHellos that the server never accepts, and sends
+junk ahead of voice and WebRTC calls. The real TLS bytes
 stay the same. It runs locally with no VPN, server, or account and needs
 administrator rights to open WinDivert.
 
@@ -84,10 +85,12 @@ start that site over.
 Add `--method=NAME` to use one method for every site without learning, and
 `--ttl=N` to send TTL decoys that expire after N hops instead of measuring.
 
-When a call starts, nopeDPI sends six zeroed UDP datagrams ahead of the
-first Discord voice packet (its IP discovery request) and ahead of the
-first STUN packet of WebRTC calls in browsers and other apps. The servers ignore them. Add `--no-udp-decoys` to
-turn this off. Run `nopeDPI --help` for all options.
+Censors also classify UDP sessions by their first packets. When an app
+starts a session to an internet address with STUN, a DTLS ClientHello, or
+an IP discovery request (as in WebRTC calls and Discord voice), nopeDPI
+first sends six zeroed UDP datagrams to the same address and port. The
+servers ignore them. Other UDP traffic, such as games and VPNs, never passes
+through nopeDPI. Add `--no-udp-decoys` to turn this off. Run `nopeDPI --help` for all options.
 
 While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
 all programs. Browsers then fall back to HTTPS over TCP, where the split
