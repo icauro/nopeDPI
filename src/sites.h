@@ -12,6 +12,8 @@ typedef enum {
     METHOD_TTL,      // Split, after a decoy that expires before the server.
     METHOD_FAKE,     // Split, after decoys of every kind.
     METHOD_DISORDER, // Every decoy, then the second half before the first.
+    METHOD_RECORD,   // Two TLS records cut inside the hostname, for censors
+                     // that put TCP segments back together.
     METHOD_COUNT
 } Method;
 

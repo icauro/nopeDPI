@@ -4,9 +4,9 @@ nopeDPI is a local anti-DPI tool for Windows 11 x64, written in C17. It
 uses WinDivert to hide the site name in HTTPS handshakes from censoring
 networks, for every program and site. It splits each TLS ClientHello inside
 the hostname, notices when a site stays blocked and moves it to stronger
-methods with decoy ClientHellos that the server never accepts, and sends
-junk ahead of voice and WebRTC calls. The real TLS bytes
-stay the same. It runs locally with no VPN, server, or account and needs
+methods with decoy ClientHellos that the server never accepts or with the
+ClientHello in two TLS records, and sends junk ahead of voice and WebRTC
+calls. The TLS handshake bytes stay the same. It runs locally with no VPN, server, or account and needs
 administrator rights to open WinDivert.
 
 ## Build
@@ -69,6 +69,14 @@ marks the handshake as blocked, and that site moves to the next method:
 | `ttl` | A decoy ClientHello for `www.microsoft.com` that expires one hop before the server, then the split. Without a hop count, the decoy gets a wrong TCP checksum instead |
 | `fake` | Decoys with a short TTL, a wrong checksum, and sequence numbers outside the TCP window, then the split |
 | `disorder` | Every decoy, then the second piece before the first |
+| `record` | The ClientHello as two TLS records cut inside the hostname, for censors that put TCP pieces back together |
+
+The `record` method adds a five-byte record header, so for the rest of that
+connection nopeDPI moves outbound TCP sequence numbers up by five and the
+server's acknowledgements back down. Each such connection gets its own
+WinDivert handle and thread until it closes. It needs the start of the
+ClientHello still held back, so a hostname that arrives two or more packets
+after the start falls back to a split.
 
 nopeDPI measures the hop count to each server from the TTL of its SYN-ACK,
 so TTL decoys need no setup. Retry the site after a block message; the

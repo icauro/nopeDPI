@@ -8,6 +8,7 @@
 #include "flows.h"
 #include "hostname.h"
 #include "packet.h"
+#include "records.h"
 #include "sites.h"
 
 #include <stdio.h>
@@ -84,6 +85,126 @@ static size_t to_ipv6(uint8_t *packet, size_t size)
     memcpy(ipv6 + 40, packet + 20, size - 20);
     memcpy(packet, ipv6, size + 20);
     return size + 20;
+}
+
+// Joins the payloads of two segments that follow each other.
+static size_t join_payloads(const PacketSplit *segments, uint8_t *stream)
+{
+    PacketInfo first;
+    PacketInfo second;
+    if (!parse_packet(segments->first, segments->first_size, &first) ||
+        !parse_packet(segments->second, segments->second_size, &second) ||
+        second.sequence != first.sequence + (uint32_t)first.payload_size) {
+        return 0;
+    }
+    memcpy(stream, first.payload, first.payload_size);
+    memcpy(stream + first.payload_size, second.payload, second.payload_size);
+    return first.payload_size + second.payload_size;
+}
+
+static int test_records(void)
+{
+    uint8_t packet[2048];
+    PacketSplit split;
+    PacketSplit out;
+    RecordSplit record;
+    const char *host = "media.example.net";
+    const size_t size = make_hello(packet, host);
+    const size_t payload_size = size - HEADER_SIZE;
+    const uint32_t start = read_u32(packet + 24); // Wraps around past cut.
+    CHECK(split_hello(packet, size, &split));
+    const uint32_t cut = read_u32(split.second + 24);
+    CHECK(!plan_record_split(start, packet + HEADER_SIZE, start + 5, &record));
+    CHECK(!plan_record_split(start, packet + HEADER_SIZE, start + (uint32_t)payload_size,
+                             &record));
+    CHECK(plan_record_split(start, packet + HEADER_SIZE, cut, &record));
+
+    // The ClientHello becomes two records, with the handshake bytes intact
+    // and the second packet no larger than the original.
+    CHECK(shift_outbound(packet, size, &record, &out) == 2);
+    CHECK(out.second_size <= size && read_u32(out.second + 24) == cut);
+    CHECK(out.first[33] == 0x10 && out.second[33] == 0x18);
+    uint8_t stream[2048];
+    CHECK(join_payloads(&out, stream) == payload_size + 5);
+    const size_t first_length = read_u16(stream + 3);
+    CHECK(first_length == cut - start - 5);
+    const uint8_t *second_header = stream + 5 + first_length;
+    CHECK(second_header[0] == 22 && second_header[1] == 3 && second_header[2] == 1);
+    CHECK(first_length + read_u16(second_header + 3) == payload_size - 5);
+    CHECK(memcmp(stream + 5, packet + HEADER_SIZE + 5, first_length) == 0);
+    CHECK(memcmp(second_header + 5, packet + HEADER_SIZE + 5 + first_length,
+                 payload_size - 5 - first_length) == 0);
+    // The censor's view of the first record ends inside the hostname.
+    size_t offset;
+    size_t length;
+    CHECK(find_hello_name(stream, 5 + first_length, &offset, &length) != HELLO_FOUND);
+
+    // A retransmission that starts just before cut puts the new header at
+    // the end of its first packet instead.
+    uint8_t late[2048];
+    const size_t late_offset = HEADER_SIZE + (cut - start) - 2;
+    const size_t late_size = HEADER_SIZE + size - late_offset;
+    memcpy(late, packet, HEADER_SIZE);
+    memcpy(late + HEADER_SIZE, packet + late_offset, size - late_offset);
+    write_u16(late + 2, late_size);
+    write_u32(late + 24, cut - 2);
+    CHECK(shift_outbound(late, late_size, &record, &out) == 2);
+    CHECK(out.first_size == HEADER_SIZE + 2 + 5 && out.second_size <= late_size);
+    CHECK(memcmp(out.first + HEADER_SIZE + 2, record.header, 5) == 0);
+    CHECK(read_u32(out.second + 24) == cut + 5);
+    CHECK(memcmp(out.second + HEADER_SIZE, late + HEADER_SIZE + 2, late_size - HEADER_SIZE - 2) ==
+          0);
+
+    // Later data and bare ACKs move up by the five header bytes; packets
+    // before cut keep their numbers but get the first record's length.
+    write_u32(late + 24, cut + 100);
+    CHECK(shift_outbound(late, late_size, &record, &out) == 1);
+    CHECK(read_u32(out.first + 24) == cut + 105 && out.first_size == late_size);
+    write_u16(late + 2, HEADER_SIZE);
+    write_u32(late + 24, cut);
+    CHECK(shift_outbound(late, HEADER_SIZE, &record, &out) == 1);
+    CHECK(read_u32(out.first + 24) == cut + 5);
+    write_u16(packet + 2, HEADER_SIZE + 10);
+    CHECK(shift_outbound(packet, HEADER_SIZE + 10, &record, &out) == 1);
+    CHECK(read_u32(out.first + 24) == start && read_u16(out.first + HEADER_SIZE + 3) ==
+                                                   first_length);
+    write_u16(packet + 2, size);
+
+    // Server acknowledgements and SACK blocks move back.
+    uint8_t reply[HEADER_SIZE + 12] = {0x45};
+    write_u16(reply + 2, sizeof reply);
+    reply[9] = 6;
+    reply[32] = 0x80; // 32-byte TCP header with options.
+    reply[33] = 0x10;
+    const uint8_t sack[12] = {1, 1, 5, 10};
+    memcpy(reply + HEADER_SIZE, sack, sizeof sack);
+    write_u32(reply + 28, cut + 50);
+    write_u32(reply + HEADER_SIZE + 4, cut - 7);
+    write_u32(reply + HEADER_SIZE + 8, cut + 3);
+    CHECK(shift_inbound(reply, sizeof reply, &record));
+    CHECK(read_u32(reply + 28) == cut + 45);
+    CHECK(read_u32(reply + HEADER_SIZE + 4) == cut - 7);
+    CHECK(read_u32(reply + HEADER_SIZE + 8) == cut);
+
+    // Each connection gets a filter WinDivert accepts.
+    PacketInfo info;
+    CHECK(parse_packet(packet, size, &info));
+    Flow flow = packet_flow(&info, true);
+    char filter[512];
+    CHECK(record_flow_filter(&flow, filter, sizeof filter));
+    CHECK(WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL));
+    WINDIVERT_ADDRESS address = {0};
+    address.Layer = WINDIVERT_LAYER_NETWORK;
+    address.Outbound = 1;
+    CHECK(!WinDivertHelperEvalFilter(filter, packet, (UINT)size, &address));
+    write_u16(packet + 2, HEADER_SIZE);
+    CHECK(WinDivertHelperEvalFilter(filter, packet, HEADER_SIZE, &address));
+    const size_t size6 = to_ipv6(packet, make_hello(packet, host));
+    CHECK(parse_packet(packet, size6, &info));
+    flow = packet_flow(&info, true);
+    CHECK(record_flow_filter(&flow, filter, sizeof filter));
+    CHECK(WinDivertHelperCompileFilter(filter, WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL));
+    return 0;
 }
 
 static int test_dns(void)
@@ -170,8 +291,10 @@ static int test_sites(void)
     CHECK(escalate_site("www.new.net", METHOD_SPLIT, &next) == SITE_UNCHANGED);
     CHECK(escalate_site("www.example.com", METHOD_TTL, &next) == SITE_ESCALATED);
     CHECK(next == METHOD_FAKE);
-    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_EXHAUSTED);
-    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_UNCHANGED);
+    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_ESCALATED);
+    CHECK(next == METHOD_RECORD && site_method("slow.example.com") == METHOD_RECORD);
+    CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_EXHAUSTED);
+    CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_UNCHANGED);
 
     // The learned file wins over the presets after a reload.
     CHECK(load_sites(presets, learned) == 3);
@@ -402,6 +525,10 @@ int main(int argc, char **argv)
     CHECK(memcmp(split.second + HEADER_SIZE, next + split.first_size,
                  split.second_size - HEADER_SIZE) == 0);
     CHECK(!continue_hello(next, next_size, &info, &split, &continuation)); // Finished.
+
+    if (test_records()) {
+        return 1;
+    }
 
     // Decoys: a fake ClientHello for another site, kept from the server.
     size = make_hello(packet, "discord.com");

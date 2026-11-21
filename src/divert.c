@@ -32,6 +32,7 @@ bool parse_packet(const uint8_t *packet, size_t size, PacketInfo *result)
         result->destination_port = tcp->DstPort;
         result->reset = tcp->Rst;
         result->syn = tcp->Syn;
+        result->fin = tcp->Fin;
         result->sequence = WinDivertHelperNtohl(tcp->SeqNum);
     } else {
         result->udp = true;

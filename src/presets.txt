@@ -4,6 +4,7 @@
 #   ttl       split, after a decoy that expires before the server
 #   fake      split, after decoys of every kind
 #   disorder  every decoy, then the second half before the first
+#   record    two TLS records cut inside the hostname
 # Sites missing here start with split and move on when they stay blocked.
 # nopeDPI saves what it learns to learned.txt, which overrides this file.
 discord.com ttl

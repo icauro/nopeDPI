@@ -36,6 +36,19 @@ typedef struct {
     uint8_t ttl; // For DECOY_TTL.
 } Decoy;
 
+enum { RECORD_HEADER_SIZE = 5 };
+
+// A connection whose ClientHello goes out as two TLS records. The second
+// record header takes five bytes of sequence space at cut, so outbound
+// sequence numbers from cut on move up by five, and acknowledgements from
+// the server move back down.
+typedef struct {
+    uint32_t start;                     // Sequence number of the record header.
+    uint32_t cut;                       // Where the second record starts.
+    uint8_t first_length[2];            // The first record's length field.
+    uint8_t header[RECORD_HEADER_SIZE]; // The second record's header.
+} RecordSplit;
+
 // Finds the SNI hostname in the TLS stream bytes that start a ClientHello.
 // The bytes may end before the ClientHello does.
 HelloStatus find_hello_name(const uint8_t *stream, size_t size, size_t *offset,
@@ -49,6 +62,20 @@ bool split_segment(const uint8_t *packet, size_t size, size_t cut, PacketSplit *
 // of the ClientHello may follow in later packets. Returns false when the
 // packet has no complete hostname to split.
 bool split_hello(const uint8_t *packet, size_t size, PacketSplit *split);
+// Plans two TLS records for a ClientHello record whose header starts at
+// sequence number start, with the second record from sequence number cut.
+// Returns false unless cut is inside the record.
+bool plan_record_split(uint32_t start, const uint8_t header[RECORD_HEADER_SIZE], uint32_t cut,
+                       RecordSplit *record);
+// Rewrites an outbound TCP packet of a record-split connection into out:
+// one packet, or two when it carries the bytes at cut. Returns how many, or
+// zero for a packet it cannot read.
+size_t shift_outbound(const uint8_t *packet, size_t size, const RecordSplit *record,
+                      PacketSplit *out);
+// Moves the acknowledgement and SACK edges of an inbound TCP packet of a
+// record-split connection back to the sequence numbers the sender knows.
+// Returns false for a packet it cannot read.
+bool shift_inbound(uint8_t *packet, size_t size, const RecordSplit *record);
 // Writes a fake ClientHello for an unblocked site, with the headers of an
 // outbound HTTPS packet. Returns its size, or zero.
 size_t make_decoy(const uint8_t *packet, size_t size, Decoy decoy, uint8_t *output);

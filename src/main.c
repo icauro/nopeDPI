@@ -12,6 +12,7 @@
 #include "hostname.h"
 #include "owner.h"
 #include "packet.h"
+#include "records.h"
 #include "replies.h"
 #include "sites.h"
 
@@ -39,6 +40,7 @@ static HANDLE divert;
 static SRWLOCK divert_lock = SRWLOCK_INIT;
 static volatile LONG draining;
 static PacketSplit split;
+static PacketSplit shifted; // Packets of two-record connections.
 static unsigned long long split_count;
 static size_t known_sites;
 
@@ -85,7 +87,7 @@ static void send_decoys(const Hello *hello, const PacketInfo *info, Method metho
                         Options options, char *note, size_t note_size)
 {
     note[0] = '\0';
-    if (method == METHOD_SPLIT) {
+    if (method == METHOD_SPLIT || method == METHOD_RECORD) {
         return;
     }
     const uint8_t ttl = options.fixed_ttl ? options.fixed_ttl : decoy_ttl(info);
@@ -110,12 +112,62 @@ static void send_decoys(const Hello *hello, const PacketInfo *info, Method metho
     }
 }
 
+// Sends a packet of a two-record connection. Returns false when it could
+// not be sent.
+static bool send_shifted(uint8_t *packet, size_t size, const WINDIVERT_ADDRESS *address,
+                         const RecordSplit *record)
+{
+    const size_t count = shift_outbound(packet, size, record, &shifted);
+    if (!count) {
+        return send_packet(divert, packet, size, address, false);
+    }
+    return send_packet(divert, shifted.first, shifted.first_size, address, false) &&
+           (count == 1 ||
+            send_packet(divert, shifted.second, shifted.second_size, address, false));
+}
+
+// Sends a ClientHello as two TLS records cut where split cut its packet,
+// and keeps rewriting the connection. Returns false when that is not
+// possible and nothing was sent.
+static bool send_records(uint8_t *packet, size_t size, const PacketInfo *info,
+                         const WINDIVERT_ADDRESS *address, const Hello *hello, bool *sent)
+{
+    // The first record's length is in the packet that starts the
+    // ClientHello, which must not have gone out yet.
+    PacketInfo first;
+    PacketInfo second;
+    RecordSplit record;
+    if (!hello->split || (!hello->send_first && hello->first != packet) ||
+        !parse_packet(hello->first, hello->first_size, &first) ||
+        first.payload_size < RECORD_HEADER_SIZE ||
+        !parse_packet(split.second, split.second_size, &second) ||
+        !plan_record_split(first.sequence, first.payload, second.sequence, &record) ||
+        !start_record_flow(info, &record)) {
+        return false;
+    }
+    *sent = (!hello->send_first ||
+             send_shifted(hello->first, hello->first_size, hello->first_address, &record)) &&
+            send_shifted(packet, size, address, &record);
+    return true;
+}
+
 // Sends a ClientHello the way its site needs and watches for the answer.
 // Returns false when the packet could not be sent.
 static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
                        const WINDIVERT_ADDRESS *address, const Hello *hello, Options options)
 {
     const Method method = site_method(split.hostname);
+    bool sent_records;
+    if (method == METHOD_RECORD &&
+        send_records(packet, size, info, address, hello, &sent_records)) {
+        if (!sent_records) {
+            return false;
+        }
+        ++split_count;
+        watch_handshake(info, split.hostname, method);
+        log_handshake(hello->owner, split.hostname, method, "two TLS records");
+        return true;
+    }
     char decoys[96];
     send_decoys(hello, info, method, options, decoys, sizeof decoys);
     if (hello->send_first &&
@@ -141,9 +193,9 @@ static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
     }
     watch_handshake(info, split.hostname, method);
     char action[128];
-    snprintf(action, sizeof action, "%s%s",
+    snprintf(action, sizeof action, "%s%s%s",
              !sent_split ? "not split" : reverse ? "split, second half first" : "split",
-             decoys);
+             decoys, method == METHOD_RECORD ? ", two records not possible here" : "");
     log_handshake(hello->owner, split.hostname, method, action);
     return true;
 }
@@ -169,6 +221,10 @@ static void send_udp_decoys(const uint8_t *packet, size_t size, const PacketInfo
 static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
                           const WINDIVERT_ADDRESS *address, Options options)
 {
+    RecordSplit record;
+    if (find_record_flow(info, &record)) {
+        return send_shifted(packet, size, address, &record);
+    }
     HelloContinuation next;
     if (continue_hello(packet, size, info, &split, &next)) {
         if (next.found) {
@@ -315,6 +371,7 @@ static int capture_packets(Options options)
     }
 
     SetConsoleCtrlHandler(stop_capture, FALSE);
+    stop_record_flows();
     AcquireSRWLockExclusive(&divert_lock);
     WinDivertClose(divert);
     divert = INVALID_HANDLE_VALUE;
@@ -374,7 +431,7 @@ int main(int argc, char **argv)
              "       nopeDPI --fix-dns | --restore-dns\n"
              "       nopeDPI --help\n"
              "  --method=NAME    use one method for every site instead of learning:\n"
-             "                   split, ttl, fake, or disorder\n"
+             "                   split, ttl, fake, disorder, or record\n"
              "  --ttl=N          send TTL decoys that expire after N hops instead of\n"
              "                   measuring the hop count to each server\n"
              "  --no-udp-decoys  do not send junk before voice and WebRTC calls\n"

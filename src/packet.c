@@ -130,7 +130,9 @@ enum {
     TCP_HEADER_MIN = 20,
     UDP_HEADER_SIZE = 8,
     TCP_ACK = 0x10,
-    TCP_PSH = 0x08
+    TCP_PSH = 0x08,
+    TCP_FIN = 0x01,
+    TCP_SACK = 5
 };
 
 // Returns the IP header size for IPv4 without options or fragments and IPv6
@@ -212,6 +214,145 @@ bool split_hello(const uint8_t *packet, size_t size, PacketSplit *split)
     }
     memcpy(split->hostname, name, length);
     split->hostname[length] = '\0';
+    return true;
+}
+
+// Returns the IP plus TCP header size of any TCP packet, or zero.
+static size_t tcp_headers_size(const uint8_t *packet, size_t size, size_t *ip_size)
+{
+    *ip_size = ip_header_size(packet, size, 6);
+    if (!*ip_size || size < *ip_size + TCP_HEADER_MIN) {
+        return 0;
+    }
+    const size_t header_size = *ip_size + (size_t)(packet[*ip_size + 12] >> 4) * 4;
+    return header_size >= *ip_size + TCP_HEADER_MIN && header_size <= size ? header_size : 0;
+}
+
+bool plan_record_split(uint32_t start, const uint8_t header[RECORD_HEADER_SIZE], uint32_t cut,
+                       RecordSplit *record)
+{
+    const uint32_t first_length = cut - start - RECORD_HEADER_SIZE;
+    const unsigned length = read_u16(header + 3);
+    if (header[0] != 22 || (int32_t)(cut - start) <= RECORD_HEADER_SIZE ||
+        first_length >= length) {
+        return false;
+    }
+    record->start = start;
+    record->cut = cut;
+    write_u16(record->first_length, first_length);
+    memcpy(record->header, header, 3);
+    write_u16(record->header + 3, length - first_length);
+    return true;
+}
+
+// Writes a segment with the headers of packet, a new sequence number, and
+// the payload pieces a then b. Only the last segment keeps PSH and FIN.
+static size_t write_segment(uint8_t *output, const uint8_t *packet, size_t header_size,
+                            size_t ip_size, uint32_t sequence, const uint8_t *a, size_t a_size,
+                            const uint8_t *b, size_t b_size, bool last)
+{
+    const size_t size = header_size + a_size + b_size;
+    memcpy(output, packet, header_size);
+    memcpy(output + header_size, a, a_size);
+    memcpy(output + header_size + a_size, b, b_size);
+    set_ip_size(output, ip_size, size);
+    write_u32(output + ip_size + 4, sequence);
+    if (!last) {
+        output[ip_size + 13] &= (uint8_t)~(TCP_PSH | TCP_FIN);
+    }
+    return size;
+}
+
+size_t shift_outbound(const uint8_t *packet, size_t size, const RecordSplit *record,
+                      PacketSplit *out)
+{
+    size_t ip_size;
+    const size_t header_size = tcp_headers_size(packet, size, &ip_size);
+    if (!header_size) {
+        return 0;
+    }
+    const uint32_t sequence = read_u32(packet + ip_size + 4);
+    const uint8_t *payload = packet + header_size;
+    const size_t payload_size = size - header_size;
+    const int32_t before_cut = (int32_t)(record->cut - sequence);
+    if (before_cut <= 0) {
+        out->first_size = write_segment(out->first, packet, header_size, ip_size,
+                                        sequence + RECORD_HEADER_SIZE, payload, payload_size,
+                                        payload, 0, true);
+        return 1;
+    }
+
+    size_t count;
+    if ((size_t)before_cut >= payload_size) {
+        out->first_size = write_segment(out->first, packet, header_size, ip_size, sequence,
+                                        payload, payload_size, payload, 0, true);
+        count = 1;
+    } else {
+        // The new header goes where it keeps both packets no larger than
+        // the original, so they still fit the path.
+        const size_t first = (size_t)before_cut;
+        const size_t second = payload_size - first;
+        const bool header_first = first < RECORD_HEADER_SIZE;
+        out->first_size = write_segment(out->first, packet, header_size, ip_size, sequence,
+                                        payload, first, record->header,
+                                        header_first ? RECORD_HEADER_SIZE : 0, false);
+        out->second_size = write_segment(
+            out->second, packet, header_size, ip_size,
+            record->cut + (header_first ? RECORD_HEADER_SIZE : 0),
+            header_first ? payload + first : record->header,
+            header_first ? second : RECORD_HEADER_SIZE, payload + first,
+            header_first ? 0 : second, true);
+        count = 2;
+    }
+    // The first record's length field may be in this packet.
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t offset = record->start + 3 + i - sequence;
+        if (offset < (uint32_t)before_cut && offset < payload_size) {
+            out->first[header_size + offset] = record->first_length[i];
+        }
+    }
+    return count;
+}
+
+// Maps a sequence number the server acknowledges back to the sender's.
+static uint32_t unshift(const RecordSplit *record, uint32_t sequence)
+{
+    const int32_t past_cut = (int32_t)(sequence - record->cut);
+    return past_cut <= 0                    ? sequence
+           : past_cut < RECORD_HEADER_SIZE ? record->cut
+                                           : sequence - RECORD_HEADER_SIZE;
+}
+
+bool shift_inbound(uint8_t *packet, size_t size, const RecordSplit *record)
+{
+    size_t ip_size;
+    const size_t header_size = tcp_headers_size(packet, size, &ip_size);
+    if (!header_size) {
+        return false;
+    }
+    uint8_t *tcp = packet + ip_size;
+    if (tcp[13] & TCP_ACK) {
+        write_u32(tcp + 8, unshift(record, read_u32(tcp + 8)));
+    }
+    // SACK blocks hold pairs of sequence numbers.
+    size_t offset = ip_size + TCP_HEADER_MIN;
+    while (offset < header_size && packet[offset] != 0) {
+        if (packet[offset] == 1) {
+            ++offset;
+            continue;
+        }
+        if (offset + 1 >= header_size || packet[offset + 1] < 2 ||
+            packet[offset + 1] > header_size - offset) {
+            break;
+        }
+        const size_t length = packet[offset + 1];
+        if (packet[offset] == TCP_SACK) {
+            for (size_t edge = offset + 2; edge + 4 <= offset + length; edge += 4) {
+                write_u32(packet + edge, unshift(record, read_u32(packet + edge)));
+            }
+        }
+        offset += length;
+    }
     return true;
 }
 

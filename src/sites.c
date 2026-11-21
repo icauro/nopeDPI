@@ -16,7 +16,8 @@ typedef struct {
     bool exhausted; // The strongest method already failed.
 } Site;
 
-static const char *const method_names[METHOD_COUNT] = {"split", "ttl", "fake", "disorder"};
+static const char *const method_names[METHOD_COUNT] = {"split", "ttl", "fake", "disorder",
+                                                                 "record"};
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static Site sites[MAX_SITES];

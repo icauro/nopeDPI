@@ -18,6 +18,7 @@ typedef struct {
     uint16_t destination_port;
     bool reset;
     bool syn;
+    bool fin;
     uint8_t ttl;       // IPv4 TTL or IPv6 hop limit as received.
     uint32_t sequence; // TCP sequence number in host byte order.
     const uint8_t *payload;
