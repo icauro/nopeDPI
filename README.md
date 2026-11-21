@@ -96,10 +96,12 @@ While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
 all programs. Browsers then fall back to HTTPS over TCP, where the split
 applies. Add `--allow-quic` to leave QUIC alone.
 
-Inbound capture is read-only. It matches replies by IP addresses and ports
-for 30 seconds after nopeDPI tracks a handshake. Windows delivers the
-original packets normally. The counts are diagnostic. A reset alone cannot
-tell you whether the server or an intermediate device sent it.
+Inbound capture is read-only. It reads SYN-ACKs, resets and ServerHellos
+from port 443 and matches them by IP addresses and ports for 30 seconds
+after a handshake. Windows delivers the original packets normally. A reset
+alone cannot tell whether the server or a censor sent it, so a site that
+resets every handshake on its own also moves through the methods; delete
+its line from `learned.txt` to start it over.
 
 nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443.
 Current browsers send ClientHellos larger than one packet. When the
