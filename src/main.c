@@ -63,10 +63,10 @@ int main(int argc, char **argv)
         return restore_dns() ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Usage: nopeDPI [run] [--method=NAME] [--ttl=N] [--no-udp-decoys]\n"
-             "               [--allow-quic]\n"
-             "       nopeDPI --fix-dns[=quad9|cloudflare] | --restore-dns\n"
-             "       nopeDPI --help\n"
+        puts("Usage: nopeDPI-console [run] [--method=NAME] [--ttl=N] [--no-udp-decoys]\n"
+             "                       [--allow-quic]\n"
+             "       nopeDPI-console --fix-dns[=quad9|cloudflare] | --restore-dns\n"
+             "       nopeDPI-console --help\n"
              "  --method=NAME    use one method for every site instead of learning:\n"
              "                   split, ttl, fake, disorder, or record\n"
              "  --ttl=N          send TTL decoys that expire after N hops instead of\n"
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
             options.fixed = true;
         } else if (strncmp(argv[i], "--ttl=", 6) != 0 ||
                    !parse_ttl(argv[i] + 6, &options.fixed_ttl)) {
-            fputs("Use nopeDPI --help for usage.\n", stderr);
+            fputs("Use nopeDPI-console --help for usage.\n", stderr);
             return 2;
         }
     }

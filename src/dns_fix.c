@@ -41,8 +41,8 @@ static const Provider providers[PROVIDER_COUNT] = {
 enum { MAX_ADDRESSES = 16, MAX_CHECKS = 16 };
 
 #define FIX_DNS_HINT                                                                       \
-    "Switch to Quad9 or Cloudflare DNS over HTTPS with nopeDPI --fix-dns or the tray "     \
-    "program's DNS buttons."
+    "Switch to Quad9 or Cloudflare DNS over HTTPS with the DNS buttons in nopeDPI or "     \
+    "with nopeDPI-console --fix-dns."
 
 typedef struct {
     char hostname[254];

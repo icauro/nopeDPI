@@ -39,31 +39,15 @@ WinDivert is a separate dependency. See its
 
 ## Run
 
-Open `.builds/clang/` in File Explorer and double-click
-`nopeDPI.exe`. Accept the Windows UAC prompt to start filtering. Keep
-`WinDivert.dll` and `WinDivert64.sys` next to the executable.
-Only one copy can capture traffic in a Windows session.
-
-You can also run it from an elevated terminal.
-
-```powershell
-.\.builds\clang\nopeDPI.exe run
-```
+Open `.builds/clang/` in File Explorer and double-click `nopeDPI.exe`.
+Accept the Windows UAC prompt. nopeDPI opens a window, filters with an icon
+in the notification area, and shows no notifications or questions. Keep
+`WinDivert.dll` and `WinDivert64.sys` next to the executable. Closing the
+window keeps nopeDPI running; click the icon to open it again.
 
 Open a blocked site, in its app or a browser, and try a fresh connection.
 An unauthenticated browser check is to open
-`https://discord.com/api/v10/gateway`. The console shows the process, remote
-address, hostname, and method for each handshake. Use Ctrl+C to stop and
-see how many handshakes were split, answered with a TLS ServerHello, or
-blocked.
-
-### Tray program
-
-`nopeDPI-tray.exe`, in the same folder, does the same filtering with a
-window and an icon in the notification area instead of a console window.
-Double-click it and accept the UAC prompt. It shows no notifications or
-questions. Closing the window keeps nopeDPI running; click the icon to
-open it again. The window has four tabs:
+`https://discord.com/api/v10/gateway`. The window has four tabs:
 
 - **Status**: whether nopeDPI is filtering, how many handshakes were split,
   answered and blocked, and a button to pause or resume. Below that, the
@@ -82,8 +66,8 @@ open it again. The window has four tabs:
   back to its preset method or a split. Sites not listed get a split.
 - **Settings**: **Block QUIC**, **Send decoys before voice and video calls**,
   **Start with Windows** and **Method** (learn per site, or one method for
-  every site), the same as the console options. Changes apply at once and
-  are kept in `HKCU\Software\nopeDPI`.
+  every site), the same as the console version's options. Changes apply at
+  once and are kept in `HKCU\Software\nopeDPI`.
 - **Log**: every message the console version prints, with times.
 
 The icon is green while filtering, grey while paused, and red after an
@@ -93,14 +77,27 @@ the menu open, and **DNS** reads **DNS (faked answers found)** when the
 check found faked answers.
 
 **Start with Windows** creates or removes a Task Scheduler task named
-`nopeDPI` that starts the tray program with administrator rights when you
-sign in, without a UAC prompt or window. Run `nopeDPI-tray.exe --background`
-yourself to start it the same way.
+`nopeDPI` that starts nopeDPI with administrator rights when you sign in,
+without a UAC prompt or window. Run `nopeDPI.exe --background` yourself to
+start it the same way.
 
-Only one copy of either program can filter at a time. Starting the tray
-program again opens the running copy's window. While the console version
-runs, the icon stays red; close the console version and choose **Start
-filtering**.
+### Console version
+
+`nopeDPI-console.exe`, in the same folder, does the same filtering in a
+console window. Run it from an elevated terminal:
+
+```powershell
+.\.builds\clang\nopeDPI-console.exe run
+```
+
+The console shows the process, remote address, hostname, and method for
+each handshake. Use Ctrl+C to stop and see how many handshakes were split,
+answered with a TLS ServerHello, or blocked.
+
+Only one copy of either program can filter at a time. Starting
+`nopeDPI.exe` again opens the running copy's window. While the console
+version runs, the icon stays red; close the console version and choose
+**Start filtering**.
 
 ### How nopeDPI picks a method
 
@@ -143,7 +140,7 @@ starts a session to an internet address with STUN, a DTLS ClientHello, or
 an IP discovery request (as in WebRTC calls and Discord voice), nopeDPI
 first sends six zeroed UDP datagrams to the same address and port. The
 servers ignore them. Other UDP traffic, such as games and VPNs, never passes
-through nopeDPI. Add `--no-udp-decoys` to turn this off. Run `nopeDPI --help` for all options.
+through nopeDPI. Add `--no-udp-decoys` to turn this off. Run `nopeDPI-console --help` for all options.
 
 While it runs, nopeDPI drops outbound QUIC (HTTP/3 over UDP port 443) for
 all programs. Browsers then fall back to HTTPS over TCP, where the split
@@ -166,13 +163,14 @@ data, so very fast uploads may slow slightly while it runs. DNS still uses
 Windows settings, and no split helps when DNS sends a site to a block page.
 At startup nopeDPI asks Windows DNS and Quad9 DNS over HTTPS for every site
 in its lists. When Windows gives no answer, or only addresses outside every
-network Quad9 names, the answer is probably faked. nopeDPI then asks before
-switching your connected network adapters to Quad9 DNS (9.9.9.9) with DNS
-over HTTPS. A site that stays blocked with every method gets the same check
-while nopeDPI runs. Run `nopeDPI --fix-dns` to switch without being asked,
-`nopeDPI --fix-dns=cloudflare` to switch to Cloudflare DNS (1.1.1.1) with
-DNS over HTTPS instead, and `nopeDPI --restore-dns` to go back to your
-network's DNS. A switch changes the adapters' Windows settings, so it stays
+network Quad9 names, the answer is probably faked. The window then says so
+on its Status tab, and the console version asks before switching your
+connected network adapters to Quad9 DNS (9.9.9.9) with DNS over HTTPS. A
+site that stays blocked with every method gets the same check while nopeDPI
+runs. Run `nopeDPI-console --fix-dns` to switch without being asked,
+`nopeDPI-console --fix-dns=cloudflare` to switch to Cloudflare DNS (1.1.1.1)
+with DNS over HTTPS instead, and `nopeDPI-console --restore-dns` to go back
+to your network's DNS. A switch changes the adapters' Windows settings, so it stays
 after nopeDPI exits and after a restart. Going back sets the adapters to the
 DNS servers the network assigns, not to servers you had set by hand.
 Encrypted ClientHello (ECH) hides the real hostname

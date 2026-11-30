@@ -42,15 +42,16 @@ add_library(nopedpi_capture STATIC src/capture.c src/divert.c src/dns_fix.c src/
     src/replies.c src/owner.c src/records.c)
 target_link_libraries(nopedpi_capture PUBLIC nopedpi_common WinDivert iphlpapi dnsapi)
 
-add_executable(nopeDPI src/main.c)
-add_executable(nopeDPI-tray WIN32 src/tray.c src/tray_window.c src/tray_log.c
-    src/autostart.c)
-target_link_libraries(nopeDPI PRIVATE nopedpi_capture)
-target_compile_definitions(nopeDPI-tray PRIVATE UNICODE _UNICODE)
-target_link_libraries(nopeDPI-tray PRIVATE nopedpi_capture comctl32 uxtheme taskschd ole32 oleaut32
+# nopeDPI.exe is the notification-area program; nopeDPI-console.exe prints
+# to a console instead.
+add_executable(nopeDPI WIN32 src/tray.c src/tray_window.c src/tray_log.c src/autostart.c)
+add_executable(nopeDPI-console src/main.c)
+target_compile_definitions(nopeDPI PRIVATE UNICODE _UNICODE)
+target_link_libraries(nopeDPI PRIVATE nopedpi_capture comctl32 uxtheme taskschd ole32 oleaut32
     secur32)
+target_link_libraries(nopeDPI-console PRIVATE nopedpi_capture)
 # WinDivert needs administrator rights, so the embedded manifests ask for them.
-foreach(program IN ITEMS nopeDPI nopeDPI-tray)
+foreach(program IN ITEMS nopeDPI nopeDPI-console)
     target_link_options(${program} PRIVATE "LINKER:/MANIFESTUAC:level='requireAdministrator'")
 endforeach()
 add_custom_command(TARGET nopeDPI POST_BUILD
