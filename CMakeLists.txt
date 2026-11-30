@@ -29,7 +29,10 @@ set(CMAKE_C_EXTENSIONS NO)
 add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic>")
 # The standard C string and file functions are used with checked sizes.
 add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS>")
-add_link_options(-fuse-ld=lld)
+# Reproducible output: the same sources and toolchain give the same bytes,
+# whatever folder they are built in and whenever.
+add_compile_options("$<$<COMPILE_LANGUAGE:C>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=;-ffile-prefix-map=${CMAKE_BINARY_DIR}/=>")
+add_link_options(-fuse-ld=lld "LINKER:/Brepro")
 
 # Parsing, logging and console helpers shared by the programs and the tests.
 add_library(nopedpi_common STATIC src/console.c src/hostname.c src/log.c src/packet.c

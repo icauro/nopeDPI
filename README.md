@@ -11,9 +11,9 @@ the same data.
 
 ## Get started
 
-1. [Build nopeDPI](#build-it-yourself), or get a build that contains
-   `nopeDPI.exe`, `WinDivert.dll` and `WinDivert64.sys` in one folder.
-   Keep the three files together.
+1. Download the zip from the Releases page and
+   [check it](#check-your-download), or [build nopeDPI](#build-it-yourself).
+   Extract it to a folder and keep its files together.
 2. Double-click `nopeDPI.exe` and accept the Windows permission prompt.
    nopeDPI needs administrator rights to see network traffic.
 3. Open a blocked site. If it was already open, reload it or restart the app.
@@ -88,6 +88,29 @@ work on the first try. No method makes a connection wait. Split adds about
   as `example.com ttl`. Delete a line from `learned.txt` to start that site
   over.
 
+## Check your download
+
+Releases are built and published only by this repository's GitHub Actions
+workflow, from a tagged commit, and each zip carries signed build
+provenance. With the [GitHub CLI](https://cli.github.com) installed, check
+that a zip came from that workflow:
+
+```powershell
+gh attestation verify nopeDPI-v1.0.0-win64.zip --repo OWNER/nopeDPI
+```
+
+Without it, compare the zip's hash with `SHA256SUMS.txt` on the release
+page:
+
+```powershell
+Get-FileHash nopeDPI-v1.0.0-win64.zip
+```
+
+The build is reproducible: with the toolchain listed in the zip's
+`toolchain.txt`, [building it yourself](#build-it-yourself) from the same
+commit gives byte-identical `nopeDPI.exe` and `nopeDPI-console.exe`.
+`WinDivert64.sys` is the driver signed by WinDivert's author, unchanged.
+
 ## Console version
 
 `nopeDPI-console.exe` does the same in a terminal and prints every
@@ -119,7 +142,8 @@ You need:
   C++ workload
 - [WinDivert 2.2.2-A](https://github.com/basil00/WinDivert/releases/tag/v2.2.2),
   extracted to `.builds/dependencies/` (or pass `-DWINDIVERT_ROOT=<folder>`
-  to the first command)
+  to the first command). The zip's SHA-256 is
+  `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15`.
 
 ```powershell
 cmake --preset clang

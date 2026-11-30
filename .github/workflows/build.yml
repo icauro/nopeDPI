@@ -1,0 +1,148 @@
+# Builds and tests every push and pull request. A pushed tag such as v1.0.0
+# also publishes a GitHub Release whose files come only from this workflow,
+# with signed build provenance anyone can check:
+#   gh attestation verify nopeDPI-v1.0.0-win64.zip --repo OWNER/REPO
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# Read-only unless a job asks for more.
+permissions:
+  contents: read
+
+env:
+  WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write      # Signs the provenance through Sigstore.
+      attestations: write  # Stores it with the repository.
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Every Action is pinned to a full commit, so a moved tag cannot change it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get WinDivert and check its hash
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'WinDivert-2.2.2-A.zip'
+          Invoke-WebRequest $env:WINDIVERT_URL -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:WINDIVERT_SHA256) {
+            throw "WinDivert zip hash $hash does not match $env:WINDIVERT_SHA256"
+          }
+          Expand-Archive $zip -DestinationPath .builds/dependencies
+
+      - name: Find the tools
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+            Add-Content $env:GITHUB_PATH "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+          }
+
+      - name: Record the toolchain
+        run: |
+          $env:PATH = "$env:ProgramFiles\LLVM\bin;$env:PATH"
+          @(
+            "clang: $((clang --version)[0])"
+            "cmake: $((cmake --version)[0])"
+            "ninja: $(ninja --version)"
+            "runner: $env:ImageOS $env:ImageVersion"
+            "commit: $env:GITHUB_SHA"
+          ) | Set-Content toolchain.txt
+          Get-Content toolchain.txt
+
+      - name: Build
+        run: |
+          cmake --preset clang
+          cmake --build --preset clang
+
+      - name: Test
+        run: ctest --preset clang
+
+      - name: Package
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $name = "nopeDPI-$version-win64"
+          $folder = "dist/$name"
+          New-Item -ItemType Directory $folder | Out-Null
+          $out = '.builds/clang'
+          Copy-Item "$out/nopeDPI.exe", "$out/nopeDPI-console.exe", "$out/WinDivert.dll",
+                    "$out/WinDivert64.sys", "$out/presets.txt", README.md, toolchain.txt $folder
+          Copy-Item .builds/dependencies/WinDivert-2.2.2-A/LICENSE "$folder/WinDivert-LICENSE.txt"
+          if (Test-Path LICENSE) { Copy-Item LICENSE $folder }
+          Compress-Archive "$folder/*" "dist/$name.zip"
+          Push-Location dist
+          $files = @("$name.zip") + (Get-ChildItem $name -File | ForEach-Object { "$name/$($_.Name)" })
+          $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } |
+            Set-Content SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+          Remove-Item $folder -Recurse
+          Copy-Item toolchain.txt dist/
+          "NAME=$name" >> $env:GITHUB_ENV
+
+      - name: Sign build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.NAME }}.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Only this job, which runs no build code, can publish.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nopeDPI-${{ github.ref_name }}-win64
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Built by GitHub Actions from commit ${GITHUB_SHA}."
+            echo
+            echo "Check that the zip came from this repository's workflow:"
+            echo
+            echo '```'
+            echo "gh attestation verify nopeDPI-${TAG}-win64.zip --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+            echo
+            echo "SHA-256:"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "Toolchain, for rebuilding the same bytes:"
+            echo
+            echo '```'
+            cat dist/toolchain.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" dist/nopeDPI-*.zip dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "nopeDPI $TAG" --notes-file notes.md
