@@ -173,9 +173,24 @@ static void make_fonts(void)
     }
 }
 
+// Controls with a tooltip. Windows sends a greyed-out control's mouse
+// messages to its parent, so each also has a tool on the parent that covers
+// its rectangle, numbered by its place here from 1.
+static HWND tipped[MAX_CONTROLS];
+static size_t tipped_count;
+
 static void place(HWND control, int x, int y, int width, int height)
 {
     MoveWindow(control, x, y, width, height, FALSE);
+    for (size_t i = 0; i < tipped_count; ++i) {
+        if (tipped[i] == control) {
+            TTTOOLINFOW tool = {.cbSize = sizeof tool,
+                                .hwnd = GetParent(control),
+                                .uId = i + 1,
+                                .rect = {x, y, x + width, y + height}};
+            SendMessageW(tips, TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
+        }
+    }
 }
 
 // Columns of the Sites tab's list and the Status tab's method table. The
@@ -214,7 +229,8 @@ static const wchar_t *const method_column_tips[METHOD_COLUMNS] = {
 static const unsigned method_numbers = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4;
 static const int method_column_widths[METHOD_COLUMNS - 1] = {170, 70, 70, 70, 95};
 
-// Adds a tooltip to a control. Labels need SS_NOTIFY to notice the mouse.
+// Adds a tooltip to a control, shown whether or not the control is greyed
+// out. Labels need SS_NOTIFY to notice the mouse.
 static void add_tip(HWND control, const wchar_t *text)
 {
     TTTOOLINFOW tool = {.cbSize = sizeof tool,
@@ -223,6 +239,12 @@ static void add_tip(HWND control, const wchar_t *text)
                         .uId = (UINT_PTR)control,
                         .lpszText = (wchar_t *)text};
     SendMessageW(tips, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+    if (tipped_count < MAX_CONTROLS) {
+        tipped[tipped_count++] = control;
+        tool.uFlags = TTF_SUBCLASS;
+        tool.uId = tipped_count; // place() sets its rectangle.
+        SendMessageW(tips, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+    }
 }
 
 static HWND add_table(Tab tab, int id, const wchar_t *const *names,
@@ -404,7 +426,8 @@ static bool create_controls(void)
     add_tip(state_label,
             L"On: nopeDPI hides the names of the sites you open from censors, so blocked "
             L"sites can open. It works for every browser and app, with no VPN.\n"
-            L"Paused: everything goes through untouched, as if nopeDPI were closed.");
+            L"Paused: everything goes through untouched, as if nopeDPI were closed.\n"
+            L"Stopped by an error: nopeDPI could not run. The Log tab says why.");
     counts_label = add_label(TAB_STATUS, L"", SS_NOTIFY);
     add_tip(counts_label,
             L"Every secure (HTTPS) connection starts with a message, the TLS handshake, that "
@@ -413,8 +436,10 @@ static bool create_controls(void)
             L"Opened: the site answered. Blocked: the network cut the connection or nothing "
             L"answered for 4 seconds.");
     pause_button = add_button(TAB_STATUS, L"Pause", CMD_PAUSE);
-    add_tip(pause_button, L"Pausing lets every connection through untouched until you resume. "
-                          L"Blocked sites may stop opening meanwhile.");
+    add_tip(pause_button,
+            L"Pause: let every connection through untouched until you resume. Blocked sites may "
+            L"not open meanwhile.\n"
+            L"Resume or Try again: start hiding site names again.");
     dns_heading = add_label(TAB_STATUS, L"DNS: how your computer finds sites", SS_NOTIFY);
     add_tip(dns_heading,
             L"DNS turns a site's name, such as discord.com, into the address of its server. "
@@ -440,16 +465,19 @@ static bool create_controls(void)
     add_tip(quad9_button,
             L"Switch every connected network adapter to Quad9 (9.9.9.9), a free DNS run by a "
             L"Swiss non-profit, encrypted with DNS over HTTPS. The change is a Windows setting: "
-            L"it stays after nopeDPI exits and after a restart. Use the network's DNS undoes it.");
+            L"it stays after nopeDPI exits and after a restart. Use the network's DNS undoes it.\n"
+            L"Greyed out while every adapter already uses Quad9.");
     cloudflare_button = add_button(TAB_STATUS, L"Use Cloudflare", CMD_DNS_CLOUDFLARE);
     add_tip(cloudflare_button,
             L"Switch every connected network adapter to Cloudflare (1.1.1.1), a free DNS, "
             L"encrypted with DNS over HTTPS. The change is a Windows setting: it stays after "
-            L"nopeDPI exits and after a restart. Use the network's DNS undoes it.");
+            L"nopeDPI exits and after a restart. Use the network's DNS undoes it.\n"
+            L"Greyed out while every adapter already uses Cloudflare.");
     restore_button = add_button(TAB_STATUS, L"Use the network's DNS", CMD_DNS_RESTORE);
     add_tip(restore_button,
             L"Go back to the DNS your router or internet provider gives you. DNS servers you "
-            L"had typed in yourself are not brought back.");
+            L"had typed in yourself are not brought back.\n"
+            L"Greyed out while every adapter already uses the network's DNS.");
     dns_label = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS | SS_NOTIFY);
     add_tip(dns_label,
             L"nopeDPI looks up the sites on its lists with your DNS and with encrypted Quad9. "
@@ -457,7 +485,8 @@ static bool create_controls(void)
             L"network is faking it. nopeDPI never changes your DNS by itself.");
     check_button = add_button(TAB_STATUS, L"Check again", CMD_DNS_CHECK);
     add_tip(check_button, L"Compare your DNS answers for the listed sites with encrypted Quad9 "
-                          L"again. The Log tab shows each site.");
+                          L"again. The Log tab shows each site.\n"
+                          L"The DNS buttons are greyed out while nopeDPI is working on DNS.");
     methods_heading = add_label(TAB_STATUS, L"How each method is doing", SS_NOTIFY);
     add_tip(methods_heading,
             L"nopeDPI has several ways (methods) to hide a site's name, from lightest to "
@@ -483,21 +512,22 @@ static bool create_controls(void)
                              L"Make browsers use connections nopeDPI can help (block QUIC)",
                              CMD_BLOCK_QUIC);
     add_tip(quic_box,
-            L"Browsers often connect with QUIC (HTTP/3), a newer kind of connection that nopeDPI "
-            L"cannot disguise. Blocking it makes them switch to regular HTTPS within a moment, "
-            L"which nopeDPI handles. Turn this off only if a site misbehaves.");
+            L"When on, nopeDPI blocks QUIC (HTTP/3), a newer kind of connection it cannot "
+            L"disguise. Browsers then switch to regular HTTPS within a moment, which nopeDPI "
+            L"handles. Turn this off only if a site misbehaves.");
     decoys_box = add_check_box(TAB_SETTINGS,
                                L"Help voice and video calls connect (Discord and WebRTC calls)",
                                CMD_UDP_DECOYS);
     add_tip(decoys_box,
-            L"Before a call starts, nopeDPI sends a few empty packets to the call server. Some "
-            L"censors decide whether to block a call from its first packets, and the empty ones "
-            L"throw them off. The server ignores them. Games and VPNs are left alone.");
+            L"When on, nopeDPI sends a few empty packets to the call server before a call "
+            L"starts. Some censors decide whether to block a call from its first packets, and "
+            L"the empty ones throw them off. The server ignores them. Games and VPNs are left "
+            L"alone.");
     autostart_box = add_check_box(TAB_SETTINGS, L"Start with Windows", CMD_AUTOSTART);
     add_tip(autostart_box,
-            L"Start nopeDPI in the background when you sign in, without the permission prompt "
-            L"or this window. It uses a Task Scheduler task named nopeDPI.");
-    method_label = add_label(TAB_SETTINGS, L"How to hide site names:", 0);
+            L"When on, nopeDPI starts in the background when you sign in, without the "
+            L"permission prompt or this window. It uses a Task Scheduler task named nopeDPI.");
+    method_label = add_label(TAB_SETTINGS, L"How to hide site names:", SS_NOTIFY);
     method_list = add_control(TAB_SETTINGS, WC_COMBOBOXW, L"",
                               WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_METHOD_LIST);
     SendMessageW(method_list, CB_ADDSTRING, 0,
@@ -507,11 +537,13 @@ static bool create_controls(void)
         swprintf(item, 64, L"Always %ls", method_labels[method]);
         SendMessageW(method_list, CB_ADDSTRING, 0, (LPARAM)item);
     }
-    add_tip(method_list,
-            L"Automatic starts every site with Split, the lightest method, and moves a site to "
-            L"a stronger method when it is blocked twice in a row. After the strongest it starts "
-            L"over. Choosing one method uses it for every site and stops learning, which is "
-            L"mostly useful for testing.");
+    static const wchar_t method_list_tip[] =
+        L"Automatic: start every site with Split, the lightest method, and move a site to a "
+        L"stronger method when it is blocked twice in a row. After the strongest, start over.\n"
+        L"Always one method: use it for every site and stop learning. Mostly useful for "
+        L"testing.";
+    add_tip(method_label, method_list_tip);
+    add_tip(method_list, method_list_tip);
     settings_note = add_label(
         TAB_SETTINGS,
         L"Changes apply right away and are remembered. Hover a setting to learn more.", 0);
@@ -519,18 +551,23 @@ static bool create_controls(void)
     sites_note = add_label(TAB_SITES, L"", 0);
     site_list = add_table(TAB_SITES, ID_SITE_LIST, site_column_names, site_column_tips,
                           SITE_COLUMNS, site_numbers, LVS_SINGLESEL);
-    site_method_label = add_label(TAB_SITES, L"Method for the selected site:", 0);
+    site_method_label = add_label(TAB_SITES, L"Method for the selected site:", SS_NOTIFY);
     site_method_list = add_control(TAB_SITES, WC_COMBOBOXW, L"",
                                    WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_SITE_METHOD);
     for (int method = 0; method < METHOD_COUNT; ++method) {
         SendMessageW(site_method_list, CB_ADDSTRING, 0, (LPARAM)method_labels[method]);
     }
-    add_tip(site_method_list, L"Use this method for the selected site from now on. It is saved "
-                              L"in learned.txt, and nopeDPI still moves the site on if it gets "
-                              L"blocked.");
+    static const wchar_t site_method_tip[] =
+        L"Use the chosen method for the selected site from now on. It is saved in learned.txt, "
+        L"and nopeDPI still moves the site on if it gets blocked.\n"
+        L"Greyed out until you select a site, and while the Settings tab uses one method for "
+        L"every site.";
+    add_tip(site_method_label, site_method_tip);
+    add_tip(site_method_list, site_method_tip);
     forget_button = add_button(TAB_SITES, L"Reset site", ID_FORGET);
     add_tip(forget_button, L"Forget what nopeDPI learned for this site and go back to its "
-                           L"built-in method or a split.");
+                           L"built-in method or a split.\n"
+                           L"Greyed out unless nopeDPI learned something for the selected site.");
 
     log_view = create_log_view(pages[TAB_LOG]);
     if (!log_view) {
