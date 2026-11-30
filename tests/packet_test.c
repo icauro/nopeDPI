@@ -10,6 +10,7 @@
 #include "packet.h"
 #include "records.h"
 #include "sites.h"
+#include "stats.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -284,17 +285,41 @@ static int test_sites(void)
     CHECK(site_method("notexample.com") == METHOD_SPLIT);
     CHECK(site_method("other.org") == METHOD_SPLIT);
 
-    // A blocked site moves on once per method, and is saved.
+    // A site blocked twice in a row moves on once per method, and is saved.
     Method next;
+    CHECK(escalate_site("cdn.new.net", METHOD_SPLIT, &next) == SITE_COUNTED);
+    CHECK(site_method("new.net") == METHOD_SPLIT);
     CHECK(escalate_site("cdn.new.net", METHOD_SPLIT, &next) == SITE_ESCALATED);
     CHECK(next == METHOD_TTL && site_method("new.net") == METHOD_TTL);
     CHECK(escalate_site("www.new.net", METHOD_SPLIT, &next) == SITE_UNCHANGED);
+    CHECK(escalate_site("www.example.com", METHOD_TTL, &next) == SITE_COUNTED);
     CHECK(escalate_site("www.example.com", METHOD_TTL, &next) == SITE_ESCALATED);
     CHECK(next == METHOD_FAKE);
+
+    // An answer in between clears the count, but only for the current method.
+    CHECK(escalate_site("example.com", METHOD_FAKE, &next) == SITE_COUNTED);
+    site_answered("www.example.com", METHOD_FAKE);
+    CHECK(escalate_site("example.com", METHOD_FAKE, &next) == SITE_COUNTED);
+    site_answered("www.example.com", METHOD_TTL);
+    CHECK(escalate_site("example.com", METHOD_FAKE, &next) == SITE_ESCALATED);
+    CHECK(site_method("example.com") == METHOD_DISORDER);
+    CHECK(set_site_method("example.com", METHOD_FAKE));
+
+    // After the strongest method, the site starts over with a split.
+    CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_COUNTED);
     CHECK(escalate_site("slow.example.com", METHOD_DISORDER, &next) == SITE_ESCALATED);
     CHECK(next == METHOD_RECORD && site_method("slow.example.com") == METHOD_RECORD);
+    CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_COUNTED);
     CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_EXHAUSTED);
+    CHECK(next == METHOD_SPLIT && site_method("slow.example.com") == METHOD_SPLIT);
     CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_UNCHANGED);
+    for (int method = METHOD_SPLIT; method < METHOD_RECORD; ++method) {
+        CHECK(escalate_site("slow.example.com", (Method)method, &next) == SITE_COUNTED);
+        CHECK(escalate_site("slow.example.com", (Method)method, &next) == SITE_ESCALATED);
+    }
+    CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_COUNTED);
+    CHECK(escalate_site("slow.example.com", METHOD_RECORD, &next) == SITE_RESTARTED);
+    CHECK(set_site_method("slow.example.com", METHOD_RECORD));
 
     // The learned file wins over the presets after a reload.
     CHECK(load_sites(presets, learned) == 3);
@@ -308,6 +333,62 @@ static int test_sites(void)
     CHECK(escalate_site("new.net", METHOD_DISORDER, &next) == SITE_UNCHANGED);
     _wremove(presets);
     _wremove(learned);
+    return 0;
+}
+
+static const SiteStats *find_stats(const SiteStats *stats, size_t count, const char *name)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(stats[i].name, name) == 0) {
+            return &stats[i];
+        }
+    }
+    return NULL;
+}
+
+static int test_stats(void)
+{
+    // Counts go to the listed site that covers the hostname, or to its key.
+    load_sites(L"", L"");
+    learn_methods();
+    CHECK(set_site_method("deep.example.com", METHOD_TTL));
+    clear_stats();
+    count_handshake("a.deep.example.com", METHOD_TTL, 600, 1);
+    count_handshake("b.deep.example.com", METHOD_TTL, 700, 2);
+    count_handshake("cdn.other.net", METHOD_SPLIT, 40, 1);
+    count_answer("a.deep.example.com", METHOD_TTL, 30);
+    count_answer("b.deep.example.com", METHOD_TTL, 90);
+    count_block("www.other.net", METHOD_SPLIT);
+    count_answer("never.seen.org", METHOD_SPLIT, 10); // Counts for the method only.
+
+    MethodStats methods[METHOD_COUNT];
+    describe_methods(methods);
+    CHECK(methods[METHOD_TTL].handshakes == 2 && methods[METHOD_TTL].answered == 2);
+    CHECK(methods[METHOD_TTL].extra_bytes == 1300 && methods[METHOD_TTL].extra_packets == 3);
+    CHECK(methods[METHOD_TTL].typical_ms == 90); // The upper middle of two.
+    CHECK(methods[METHOD_SPLIT].blocked == 1 && methods[METHOD_SPLIT].answered == 1);
+    CHECK(methods[METHOD_FAKE].handshakes == 0 && methods[METHOD_FAKE].typical_ms == 0);
+
+    SiteStats sites[8];
+    const size_t count = describe_site_stats(sites, 8);
+    CHECK(count == 2);
+    const SiteStats *deep = find_stats(sites, count, "deep.example.com");
+    CHECK(deep && deep->handshakes == 2 && deep->answered == 2 && deep->blocked == 0);
+    CHECK(deep->method == METHOD_TTL);
+    const SiteStats *other = find_stats(sites, count, "other.net");
+    CHECK(other && other->handshakes == 1 && other->blocked == 1 && other->answered == 0);
+
+    // The median follows the latest answers.
+    for (int i = 0; i < 40; ++i) {
+        count_answer("deep.example.com", METHOD_TTL, 200);
+    }
+    describe_methods(methods);
+    CHECK(methods[METHOD_TTL].typical_ms == 200);
+
+    clear_stats();
+    CHECK(describe_site_stats(sites, 8) == 0);
+    describe_methods(methods);
+    CHECK(methods[METHOD_TTL].handshakes == 0);
     return 0;
 }
 
@@ -570,7 +651,7 @@ int main(int argc, char **argv)
     CHECK(first_udp_packet(&info));
     CHECK(!first_udp_packet(&info));
 
-    if (test_sites()) {
+    if (test_sites() || test_stats()) {
         return 1;
     }
 

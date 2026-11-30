@@ -33,7 +33,7 @@ add_link_options(-fuse-ld=lld)
 
 # Parsing, logging and console helpers shared by the programs and the tests.
 add_library(nopedpi_common STATIC src/console.c src/hostname.c src/log.c src/packet.c
-    src/sites.c src/doh.c)
+    src/sites.c src/stats.c src/doh.c)
 target_include_directories(nopedpi_common PUBLIC src)
 target_link_libraries(nopedpi_common PUBLIC winhttp)
 

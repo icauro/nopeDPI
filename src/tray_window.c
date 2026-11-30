@@ -9,6 +9,7 @@
 #include <wchar.h>
 
 #include "log.h"
+#include "stats.h"
 #include "tray_log.h"
 
 // Use the current look for buttons, check boxes and tabs.
@@ -17,7 +18,15 @@
                         "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' "          \
                         "language='*'\"")
 
-enum { ID_TABS = 1000, ID_METHOD_LIST, ID_SITE_LIST, ID_SITE_METHOD, ID_FORGET, MAX_CONTROLS = 32 };
+enum {
+    ID_TABS = 1000,
+    ID_METHOD_LIST,
+    ID_SITE_LIST,
+    ID_SITE_METHOD,
+    ID_FORGET,
+    ID_METHOD_TABLE,
+    MAX_CONTROLS = 32
+};
 
 const COLORREF state_colors[STATE_COUNT] = {RGB(22, 128, 61), RGB(110, 110, 110),
                                             RGB(196, 43, 28)};
@@ -40,6 +49,7 @@ enum { DNS_LINES = 2 };
 static HWND dns_marks[DNS_LINES], dns_lines[DNS_LINES];
 static bool dns_safe[DNS_LINES];
 static HWND quad9_button, cloudflare_button, restore_button;
+static HWND methods_heading, method_table;
 static HWND closing_note, exit_button;
 static HWND quic_box, decoys_box, autostart_box, method_label, method_list, settings_note;
 static HWND sites_note, site_list, site_method_label, site_method_list, forget_button;
@@ -49,10 +59,22 @@ static UINT dpi = 96;
 static Tab shown_tab = TAB_STATUS;
 static State shown_state = STATE_PAUSED;
 
+// A row of the Sites tab: a listed site, or one only seen since the
+// program started.
+typedef struct {
+    SiteInfo site;
+    bool listed;
+    SiteStats stats; // Zero counts when it has not been seen.
+} SiteRow;
+
+enum { MAX_SITE_ROWS = SITE_LIMIT + STATS_SITE_LIMIT };
+
 // The Sites tab's rows, sorted by name.
-static SiteInfo shown_sites[SITE_LIMIT];
+static SiteRow shown_sites[MAX_SITE_ROWS];
 static size_t shown_site_count;
 static unsigned long shown_site_changes = (unsigned long)-1;
+static unsigned long shown_stats_changes = (unsigned long)-1;
+static unsigned long shown_method_changes = (unsigned long)-1;
 static bool methods_fixed; // Every site uses one method, so the list does not apply.
 
 // Every control on the pages, for setting fonts.
@@ -121,6 +143,7 @@ static void make_fonts(void)
         SendMessageW(dns_marks[i], WM_SETFONT, (WPARAM)mark_font, FALSE);
     }
     SendMessageW(dns_heading, WM_SETFONT, (WPARAM)heading_font, FALSE);
+    SendMessageW(methods_heading, WM_SETFONT, (WPARAM)heading_font, FALSE);
     set_log_dpi(dpi);
     for (size_t i = 0; i < sizeof old / sizeof old[0]; ++i) {
         if (old[i]) {
@@ -132,6 +155,48 @@ static void make_fonts(void)
 static void place(HWND control, int x, int y, int width, int height)
 {
     MoveWindow(control, x, y, width, height, FALSE);
+}
+
+// Columns of the Sites tab's list and the Status tab's method table. The
+// last column of each takes the width the others leave.
+enum { SITE_COLUMNS = 7, METHOD_COLUMNS = 6 };
+static const wchar_t *const site_column_names[SITE_COLUMNS] = {
+    L"Site", L"Method", L"Source", L"Handshakes", L"Blocked", L"Typical time", L"Note"};
+static const int site_column_widths[SITE_COLUMNS - 1] = {160, 105, 140, 85, 65, 90};
+static const wchar_t *const method_column_names[METHOD_COLUMNS] = {
+    L"Method", L"Handshakes", L"Answered", L"Blocked", L"Typical time", L"Extra per handshake"};
+static const int method_column_widths[METHOD_COLUMNS - 1] = {140, 90, 80, 70, 90};
+
+static HWND add_table(Tab tab, int id, const wchar_t *const *names, int columns, DWORD style)
+{
+    HWND table = add_control(tab, WC_LISTVIEWW, L"",
+                             WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | style, id);
+    ListView_SetExtendedListViewStyle(table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SetWindowTheme(table, L"Explorer", NULL);
+    for (int column = 0; column < columns; ++column) {
+        // Counts line up on the right.
+        const bool number = column > 0 && wcscmp(names[column], L"Note") != 0 &&
+                            wcscmp(names[column], L"Method") != 0 &&
+                            wcscmp(names[column], L"Source") != 0 &&
+                            wcscmp(names[column], L"Extra per handshake") != 0;
+        LVCOLUMNW item = {.mask = LVCF_TEXT | LVCF_FMT,
+                          .fmt = number ? LVCFMT_RIGHT : LVCFMT_LEFT,
+                          .pszText = (wchar_t *)names[column]};
+        ListView_InsertColumn(table, column, &item);
+    }
+    return table;
+}
+
+static void fit_columns(HWND table, const int *widths, int columns)
+{
+    RECT list;
+    GetClientRect(table, &list);
+    int rest = list.right - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+    for (int column = 0; column < columns - 1; ++column) {
+        ListView_SetColumnWidth(table, column, scale(widths[column]));
+        rest -= scale(widths[column]);
+    }
+    ListView_SetColumnWidth(table, columns - 1, rest > scale(120) ? rest : scale(120));
 }
 
 static void lay_out(void)
@@ -183,6 +248,12 @@ static void lay_out(void)
     y += button + scale(12);
     place(dns_label, left, y + scale(5), width - scale(120) - gap, line);
     place(check_button, right - scale(120), y, scale(120), button);
+    y += button + scale(22);
+    place(methods_heading, left, y, width, line);
+    y += line + scale(4);
+    const int table_bottom = bottom - button - scale(12);
+    place(method_table, left, y, width, table_bottom > y ? table_bottom - y : 0);
+    fit_columns(method_table, method_column_widths, METHOD_COLUMNS);
     place(exit_button, right - scale(120), bottom - button, scale(120), button);
     place(closing_note, left, bottom - button, width - scale(130), button);
 
@@ -203,16 +274,7 @@ static void lay_out(void)
     y += line * 2 + gap;
     const int row = bottom - button;
     place(site_list, left, y, width, row - gap - y);
-    // The Note column takes the width the others leave.
-    static const int column_widths[] = {180, 120, 170};
-    RECT list;
-    GetClientRect(site_list, &list);
-    int note = list.right - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
-    for (int column = 0; column < 3; ++column) {
-        ListView_SetColumnWidth(site_list, column, scale(column_widths[column]));
-        note -= scale(column_widths[column]);
-    }
-    ListView_SetColumnWidth(site_list, 3, note > scale(120) ? note : scale(120));
+    fit_columns(site_list, site_column_widths, SITE_COLUMNS);
     place(site_method_label, left, row + scale(5), scale(190), line);
     place(site_method_list, left + scale(196), row + scale(2), scale(180), scale(200));
     place(forget_button, right - scale(150), row, scale(150), button);
@@ -266,6 +328,14 @@ static bool create_controls(void)
     restore_button = add_button(TAB_STATUS, L"Use the network's DNS", CMD_DNS_RESTORE);
     dns_label = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS);
     check_button = add_button(TAB_STATUS, L"Check sites", CMD_DNS_CHECK);
+    methods_heading = add_label(TAB_STATUS, L"Methods since nopeDPI started", 0);
+    method_table = add_table(TAB_STATUS, ID_METHOD_TABLE, method_column_names, METHOD_COLUMNS,
+                             LVS_NOSORTHEADER);
+    for (int method = 0; method < METHOD_COUNT; ++method) {
+        LVITEMW item = {.mask = LVIF_TEXT, .iItem = method,
+                        .pszText = (wchar_t *)method_labels[method]};
+        ListView_InsertItem(method_table, &item);
+    }
     closing_note = add_label(TAB_STATUS,
                              L"Closing this window keeps nopeDPI running in the notification "
                              L"area.",
@@ -293,17 +363,8 @@ static bool create_controls(void)
         0);
 
     sites_note = add_label(TAB_SITES, L"", 0);
-    site_list = add_control(TAB_SITES, WC_LISTVIEWW, L"",
-                            WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
-                                LVS_SHOWSELALWAYS,
-                            ID_SITE_LIST);
-    ListView_SetExtendedListViewStyle(site_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    SetWindowTheme(site_list, L"Explorer", NULL);
-    static const wchar_t *const column_names[] = {L"Site", L"Method", L"Source", L"Note"};
-    for (int column = 0; column < 4; ++column) {
-        LVCOLUMNW item = {.mask = LVCF_TEXT, .pszText = (wchar_t *)column_names[column]};
-        ListView_InsertColumn(site_list, column, &item);
-    }
+    site_list = add_table(TAB_SITES, ID_SITE_LIST, site_column_names, SITE_COLUMNS,
+                          LVS_SINGLESEL);
     site_method_label = add_label(TAB_SITES, L"Method for the selected site:", 0);
     site_method_list = add_control(TAB_SITES, WC_COMBOBOXW, L"",
                                    WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_SITE_METHOD);
@@ -328,7 +389,7 @@ static bool create_controls(void)
 static const SiteInfo *selected_site(void)
 {
     const int row = ListView_GetNextItem(site_list, -1, LVNI_SELECTED);
-    return row >= 0 && (size_t)row < shown_site_count ? &shown_sites[row] : NULL;
+    return row >= 0 && (size_t)row < shown_site_count ? &shown_sites[row].site : NULL;
 }
 
 static void update_site_controls(void)
@@ -343,49 +404,140 @@ static void update_site_controls(void)
     }
 }
 
-static int compare_sites(const void *a, const void *b)
+static int compare_rows(const void *a, const void *b)
 {
-    return strcmp(((const SiteInfo *)a)->name, ((const SiteInfo *)b)->name);
+    return strcmp(((const SiteRow *)a)->site.name, ((const SiteRow *)b)->site.name);
 }
 
-static void set_cell(int row, int column, const wchar_t *text)
+// Changes a cell only when its text differs, so the table does not flicker.
+static void set_cell(HWND table, int row, int column, const wchar_t *text)
 {
-    ListView_SetItemText(site_list, row, column, (wchar_t *)text);
+    wchar_t current[256];
+    ListView_GetItemText(table, row, column, current, 256);
+    if (wcscmp(current, text) != 0) {
+        ListView_SetItemText(table, row, column, (wchar_t *)text);
+    }
+}
+
+static void format_count(unsigned long long count, wchar_t text[32])
+{
+    swprintf(text, 32, L"%llu", count);
+}
+
+static void format_time(unsigned long long answered, unsigned ms, wchar_t text[32])
+{
+    if (answered) {
+        swprintf(text, 32, L"%u ms", ms);
+    } else {
+        text[0] = L'\0';
+    }
+}
+
+// Collects the listed sites and the sites seen since the program started.
+static size_t collect_rows(SiteRow *rows)
+{
+    static SiteInfo listed[SITE_LIMIT];
+    static SiteStats seen[STATS_SITE_LIMIT];
+    const size_t listed_count = describe_sites(listed, SITE_LIMIT);
+    const size_t seen_count = describe_site_stats(seen, STATS_SITE_LIMIT);
+    size_t count = 0;
+    for (size_t i = 0; i < listed_count; ++i) {
+        rows[count++] = (SiteRow){.site = listed[i], .listed = true};
+    }
+    for (size_t i = 0; i < seen_count; ++i) {
+        SiteRow *row = NULL;
+        for (size_t j = 0; j < listed_count; ++j) {
+            if (strcmp(rows[j].site.name, seen[i].name) == 0) {
+                row = &rows[j];
+                break;
+            }
+        }
+        if (!row) {
+            row = &rows[count++];
+            *row = (SiteRow){.site = {.method = METHOD_SPLIT}};
+            strcpy(row->site.name, seen[i].name);
+        }
+        row->stats = seen[i];
+    }
+    qsort(rows, count, sizeof rows[0], compare_rows);
+    return count;
+}
+
+static void fill_site_row(int row, const SiteRow *entry)
+{
+    const SiteInfo *info = &entry->site;
+    set_cell(site_list, row, 1, method_labels[info->method]);
+    wchar_t text[96];
+    if (!entry->listed) {
+        wcscpy(text, L"Not listed");
+    } else if (info->learned && info->preset) {
+        swprintf(text, 96, L"Learned (preset: %ls)", method_labels[info->preset_method]);
+    } else {
+        wcscpy(text, info->learned ? L"Learned" : L"Preset");
+    }
+    set_cell(site_list, row, 2, text);
+    const SiteStats *stats = &entry->stats;
+    if (stats->handshakes) {
+        format_count(stats->handshakes, text);
+    } else {
+        text[0] = L'\0';
+    }
+    set_cell(site_list, row, 3, text);
+    if (stats->handshakes) {
+        format_count(stats->blocked, text);
+    }
+    set_cell(site_list, row, 4, text);
+    format_time(stats->answered, stats->typical_ms, text);
+    set_cell(site_list, row, 5, text);
+    set_cell(site_list, row, 6,
+             info->exhausted ? L"Started over after every method failed" : L"");
 }
 
 static void load_site_list(void)
 {
+    static SiteRow rows[MAX_SITE_ROWS];
+    shown_site_changes = site_changes();
+    shown_stats_changes = stats_changes();
+    const size_t count = collect_rows(rows);
+
+    // The same sites in the same order only need their cells updated, which
+    // keeps the scroll position and the selection.
+    bool same = count == shown_site_count;
+    for (size_t i = 0; same && i < count; ++i) {
+        same = strcmp(rows[i].site.name, shown_sites[i].site.name) == 0;
+    }
+    if (same) {
+        memcpy(shown_sites, rows, count * sizeof rows[0]);
+        for (size_t i = 0; i < count; ++i) {
+            fill_site_row((int)i, &shown_sites[i]);
+        }
+        update_site_controls();
+        return;
+    }
+
     char selected[254] = "";
     const SiteInfo *site = selected_site();
     if (site) {
         strcpy(selected, site->name);
     }
-    shown_site_changes = site_changes();
-    shown_site_count = describe_sites(shown_sites, SITE_LIMIT);
-    qsort(shown_sites, shown_site_count, sizeof shown_sites[0], compare_sites);
+    const int top = ListView_GetTopIndex(site_list);
+    memcpy(shown_sites, rows, count * sizeof rows[0]);
+    shown_site_count = count;
 
     SendMessageW(site_list, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(site_list);
     int reselect = -1;
     for (size_t i = 0; i < shown_site_count; ++i) {
-        const SiteInfo *info = &shown_sites[i];
+        const SiteRow *entry = &shown_sites[i];
         const int row = (int)i;
         wchar_t name[254];
-        if (!MultiByteToWideChar(CP_UTF8, 0, info->name, -1, name, 254)) {
+        if (!MultiByteToWideChar(CP_UTF8, 0, entry->site.name, -1, name, 254)) {
             name[0] = L'\0';
         }
         LVITEMW item = {.mask = LVIF_TEXT, .iItem = row, .pszText = name};
         ListView_InsertItem(site_list, &item);
-        set_cell(row, 1, method_labels[info->method]);
-        wchar_t source[96];
-        if (info->learned && info->preset) {
-            swprintf(source, 96, L"Learned (preset: %ls)", method_labels[info->preset_method]);
-        } else {
-            wcscpy(source, info->learned ? L"Learned" : L"Preset");
-        }
-        set_cell(row, 2, source);
-        set_cell(row, 3, info->exhausted ? L"Blocked with every method" : L"");
-        if (strcmp(info->name, selected) == 0) {
+        fill_site_row(row, entry);
+        if (strcmp(entry->site.name, selected) == 0) {
             reselect = row;
         }
     }
@@ -393,9 +545,60 @@ static void load_site_list(void)
         ListView_SetItemState(site_list, reselect, LVIS_SELECTED | LVIS_FOCUSED,
                               LVIS_SELECTED | LVIS_FOCUSED);
     }
+    // Keep the rows that were in view.
+    RECT first;
+    if (top > 0 && ListView_GetItemRect(site_list, 0, &first, LVIR_BOUNDS)) {
+        ListView_Scroll(site_list, 0, top * (first.bottom - first.top));
+    }
     SendMessageW(site_list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(site_list, NULL, TRUE);
     update_site_controls();
+}
+
+// Describes the average extra traffic per handshake, such as "1.6 KB in 3
+// packets".
+static void format_extra(const MethodStats *stats, wchar_t text[64])
+{
+    if (!stats->handshakes) {
+        text[0] = L'\0';
+        return;
+    }
+    const unsigned long long bytes = (stats->extra_bytes + stats->handshakes / 2) /
+                                     stats->handshakes;
+    const unsigned long long packets = (stats->extra_packets + stats->handshakes / 2) /
+                                       stats->handshakes;
+    wchar_t size[32];
+    if (bytes < 1000) {
+        swprintf(size, 32, L"%llu B", bytes);
+    } else {
+        swprintf(size, 32, L"%.1f KB", (double)bytes / 1000.0);
+    }
+    swprintf(text, 64, L"%ls in %llu packet%ls", size, packets, packets == 1 ? L"" : L"s");
+}
+
+static void update_method_table(void)
+{
+    const unsigned long changes = stats_changes();
+    if (changes == shown_method_changes) {
+        return;
+    }
+    shown_method_changes = changes;
+    MethodStats stats[METHOD_COUNT];
+    describe_methods(stats);
+    for (int method = 0; method < METHOD_COUNT; ++method) {
+        const MethodStats *counts = &stats[method];
+        wchar_t text[64];
+        format_count(counts->handshakes, text);
+        set_cell(method_table, method, 1, text);
+        format_count(counts->answered, text);
+        set_cell(method_table, method, 2, text);
+        format_count(counts->blocked, text);
+        set_cell(method_table, method, 3, text);
+        format_time(counts->answered, counts->typical_ms, text);
+        set_cell(method_table, method, 4, text);
+        format_extra(counts, text);
+        set_cell(method_table, method, 5, text);
+    }
 }
 
 static void change_selected_site(int id)
@@ -478,8 +681,8 @@ static LRESULT CALLBACK main_window_proc(HWND hwnd, UINT message, WPARAM wparam,
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *limits = (MINMAXINFO *)lparam;
-        limits->ptMinTrackSize.x = scale(600);
-        limits->ptMinTrackSize.y = scale(470);
+        limits->ptMinTrackSize.x = scale(640);
+        limits->ptMinTrackSize.y = scale(620);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -559,8 +762,8 @@ bool create_main_window(HINSTANCE instance, HICON icon, HWND command_window)
     }
     const int system_dpi = (int)GetDpiForSystem();
     return CreateWindowExW(0, window_class, L"nopeDPI", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                           CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(720, system_dpi, 96),
-                           MulDiv(540, system_dpi, 96), NULL, NULL, instance, NULL) != NULL;
+                           CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(860, system_dpi, 96),
+                           MulDiv(680, system_dpi, 96), NULL, NULL, instance, NULL) != NULL;
 }
 
 void show_main_window(Tab tab)
@@ -693,6 +896,7 @@ void update_main_window(const WindowView *view)
                                                          : L"Resume filtering");
 
     update_dns(view);
+    update_method_table();
 
     set_check(quic_box, view->options.block_quic);
     set_check(decoys_box, view->options.udp_decoys);
@@ -709,11 +913,13 @@ void update_main_window(const WindowView *view)
                  L"tab to use these methods.",
                  method_labels[view->options.method]);
     } else {
-        wcscpy(text, L"Sites that need more than a split. nopeDPI adds a site when it stays "
-                     L"blocked and saves it to learned.txt. A site not listed gets a split.");
+        wcscpy(text, L"Sites that need more than a split, and the sites seen since nopeDPI "
+                     L"started. nopeDPI lists a site when it stays blocked and saves it to "
+                     L"learned.txt. A site not listed gets a split.");
     }
     set_text(sites_note, text);
-    const bool changed = site_changes() != shown_site_changes;
+    const bool changed =
+        site_changes() != shown_site_changes || stats_changes() != shown_stats_changes;
     if (changed || methods_fixed != view->options.fixed) {
         methods_fixed = view->options.fixed;
         if (changed) {

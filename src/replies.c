@@ -6,6 +6,7 @@
 #include "filter.h"
 #include "log.h"
 #include "packet.h"
+#include "stats.h"
 
 enum {
     MAX_WATCHES = 256,
@@ -18,6 +19,7 @@ enum {
 typedef struct {
     Flow connection;
     ULONGLONG sent;
+    LONGLONG sent_precise; // QueryPerformanceCounter, for the answer time.
     ULONGLONG expires;
     Method method;
     bool answered; // A ServerHello arrived.
@@ -41,6 +43,21 @@ static Route routes[MAX_ROUTES];
 static unsigned long long server_hellos;
 static unsigned long long blocked;
 
+static LONGLONG precise_now(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+static unsigned elapsed_ms(LONGLONG since)
+{
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    const LONGLONG ticks = precise_now() - since;
+    return ticks > 0 ? (unsigned)(ticks * 1000 / frequency.QuadPart) : 0;
+}
+
 void watch_handshake(const PacketInfo *info, const char *hostname, Method method)
 {
     const Flow connection = packet_flow(info, true);
@@ -59,7 +76,8 @@ void watch_handshake(const PacketInfo *info, const char *hostname, Method method
         }
     }
     if (slot) {
-        *slot = (Watch){connection, now, now + WATCH_TIME_MS, method, false, false, ""};
+        *slot = (Watch){connection, now, precise_now(), now + WATCH_TIME_MS, method,
+                        false, false, ""};
         strcpy(slot->hostname, hostname);
     }
     ReleaseSRWLockExclusive(&lock);
@@ -67,16 +85,26 @@ void watch_handshake(const PacketInfo *info, const char *hostname, Method method
 
 static void report_blocked(const Watch *watch, const char *reason)
 {
+    count_block(watch->hostname, watch->method);
     Method next;
     switch (escalate_site(watch->hostname, watch->method, &next)) {
+    case SITE_COUNTED:
+        log_message(LOG_INFO, "%s: %s with %s. Keeping it unless the next try fails too.",
+                    watch->hostname, reason, method_name(watch->method));
+        break;
     case SITE_ESCALATED:
-        log_message(LOG_NOTICE, "%s: %s with %s. Using %s for this site from now on.",
+        log_message(LOG_NOTICE, "%s: %s with %s again. Using %s for this site from now on.",
                     watch->hostname, reason, method_name(watch->method), method_name(next));
         break;
     case SITE_EXHAUSTED:
-        log_message(LOG_NOTICE, "%s: %s with every method. Checking its DNS.",
-                    watch->hostname, reason);
+        log_message(LOG_NOTICE,
+                    "%s: %s with every method. Starting over with %s and checking its DNS.",
+                    watch->hostname, reason, method_name(next));
         check_site_dns(watch->hostname);
+        break;
+    case SITE_RESTARTED:
+        log_message(LOG_NOTICE, "%s: %s with every method again. Starting over with %s.",
+                    watch->hostname, reason, method_name(next));
         break;
     case SITE_UNCHANGED:
         break;
@@ -153,6 +181,8 @@ static DWORD WINAPI receive_replies(void *context)
         const Flow connection = packet_flow(&info, false);
         Watch reset_watch;
         bool reset_blocked = false;
+        bool answered = false;
+        unsigned answer_ms = 0;
 
         AcquireSRWLockExclusive(&lock);
         const ULONGLONG now = GetTickCount64();
@@ -167,6 +197,10 @@ static DWORD WINAPI receive_replies(void *context)
             if (!info.reset && !watch->answered) {
                 watch->answered = true;
                 ++server_hellos;
+                // A late answer after a timeout still shows the method works.
+                reset_watch = *watch;
+                answered = true;
+                answer_ms = elapsed_ms(watch->sent_precise);
             } else if (info.reset && !watch->answered && !watch->blocked) {
                 watch->blocked = true;
                 ++blocked;
@@ -178,6 +212,12 @@ static DWORD WINAPI receive_replies(void *context)
         ReleaseSRWLockExclusive(&lock);
         if (reset_blocked) {
             report_blocked(&reset_watch, "reset");
+        } else if (answered) {
+            site_answered(reset_watch.hostname, reset_watch.method);
+            // A late answer is already counted as blocked.
+            if (!reset_watch.blocked) {
+                count_answer(reset_watch.hostname, reset_watch.method, answer_ms);
+            }
         }
     }
     return GetLastError();

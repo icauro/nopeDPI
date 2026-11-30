@@ -57,11 +57,15 @@ An unauthenticated browser check is to open
   network's DNS. The button for the DNS already in use is off. A last line
   says whether blocked sites get faked DNS answers, with **Check sites** to
   check again. The program checks at startup and after each switch without
-  changing DNS on its own. **Exit nopeDPI** stops filtering and closes the
-  program.
-- **Sites**: every site from `presets.txt` and `learned.txt`, with its
-  method, where the method came from, and whether it stayed blocked with
-  every method. Select a site to give it another method, which is saved to
+  changing DNS on its own. A table then shows, for each method since
+  nopeDPI started, how many handshakes used it, how many the server
+  answered or a censor blocked, the typical time from ClientHello to
+  ServerHello, and how much nopeDPI sent per handshake beyond the program's
+  own packets. **Exit nopeDPI** stops filtering and closes the program.
+- **Sites**: every site from `presets.txt` and `learned.txt`, and every
+  other site seen since nopeDPI started, with its method, where the method
+  came from, its handshakes, how many were blocked, the typical time to a
+  ServerHello, and whether it started over after every method failed. Select a site to give it another method, which is saved to
   `learned.txt`, or choose **Start over** to remove a learned site and go
   back to its preset method or a split. Sites not listed get a split.
 - **Settings**: **Block QUIC**, **Send decoys before voice and video calls**,
@@ -92,7 +96,8 @@ console window. Run it from an elevated terminal:
 
 The console shows the process, remote address, hostname, and method for
 each handshake. Use Ctrl+C to stop and see how many handshakes were split,
-answered with a TLS ServerHello, or blocked.
+answered with a TLS ServerHello, or blocked, with the same counts, typical
+times and extra traffic per method as the window.
 
 Only one copy of either program can filter at a time. Starting
 `nopeDPI.exe` again opens the running copy's window. While the console
@@ -103,7 +108,9 @@ version runs, the icon stays red; close the console version and choose
 
 Every handshake is split inside its hostname. nopeDPI then watches for the
 server's ServerHello. A TCP reset before it, or no answer within 4 seconds,
-marks the handshake as blocked, and that site moves to the next method:
+marks the handshake as blocked. A site blocked twice in a row with the same
+method, with no ServerHello in between, moves to the next method. One
+failure alone can be a slow or overloaded server, so it changes nothing:
 
 | Method | What goes out |
 | --- | --- |
@@ -120,9 +127,29 @@ WinDivert handle and thread until it closes. It needs the start of the
 ClientHello still held back, so a hostname that arrives two or more packets
 after the start falls back to a split.
 
+No method makes a connection wait. What each costs on the wire:
+
+| Method | Extra per handshake |
+| --- | --- |
+| `split` | One packet's headers, about 40 bytes (60 over IPv6) |
+| `ttl` | That, plus one decoy ClientHello of up to 1 KB |
+| `fake`, `disorder` | That, plus up to three decoys |
+| `record` | Five bytes, but every later packet of the connection passes through its own nopeDPI thread until it closes |
+
+The typical time is the median of the latest 32 answers. It includes the
+round trip to the server and the server's own delay, so compare methods for
+the same site rather than across sites. An answer that came after the
+4-second limit counts as blocked and is left out.
+
 nopeDPI measures the hop count to each server from the TTL of its SYN-ACK,
 so TTL decoys need no setup. Retry the site after a block message; the
 next connection uses the stronger method.
+
+When `record` fails twice too, the site starts over with `split` and the
+next round through the methods begins, so a site never stays on a method
+that does not work for it. Some servers reject methods that others accept,
+such as a ClientHello in two records, and starting over lets those sites
+settle on a lighter one.
 
 A site is the name its owner registered, such as `example.com` for
 `cdn.example.com`. `presets.txt` next to the executable lists sites known
@@ -130,7 +157,7 @@ to need more than a split, so they work on the first try. nopeDPI saves
 what it learns to `learned.txt` in the same folder, which wins over the
 presets. Both use `site method` lines. An entry covers the site and its
 subdomains, and the longest match wins. Delete a line from `learned.txt` to
-start that site over.
+start that site over, or use **Start over** on the Sites tab.
 
 Add `--method=NAME` to use one method for every site without learning, and
 `--ttl=N` to send TTL decoys that expire after N hops instead of measuring.
@@ -150,8 +177,8 @@ Inbound capture is read-only. It reads SYN-ACKs, resets and ServerHellos
 from port 443 and matches them by IP addresses and ports for 30 seconds
 after a handshake. Windows delivers the original packets normally. A reset
 alone cannot tell whether the server or a censor sent it, so a site that
-resets every handshake on its own also moves through the methods; delete
-its line from `learned.txt` to start it over.
+resets every handshake on its own also moves through the methods and
+starts over after the last one.
 
 nopeDPI handles outbound IPv4 and IPv6 TCP connections on port 443.
 Current browsers send ClientHellos larger than one packet. When the
@@ -166,7 +193,7 @@ in its lists. When Windows gives no answer, or only addresses outside every
 network Quad9 names, the answer is probably faked. The window then says so
 on its Status tab, and the console version asks before switching your
 connected network adapters to Quad9 DNS (9.9.9.9) with DNS over HTTPS. A
-site that stays blocked with every method gets the same check while nopeDPI
+site that fails with every method gets the same check, once, while nopeDPI
 runs. Run `nopeDPI-console --fix-dns` to switch without being asked,
 `nopeDPI-console --fix-dns=cloudflare` to switch to Cloudflare DNS (1.1.1.1)
 with DNS over HTTPS instead, and `nopeDPI-console --restore-dns` to go back

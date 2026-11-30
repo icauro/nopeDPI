@@ -14,6 +14,7 @@
 #include "packet.h"
 #include "records.h"
 #include "replies.h"
+#include "stats.h"
 
 enum { UDP_DECOYS = 6 };
 
@@ -35,6 +36,21 @@ static PacketSplit split;
 static PacketSplit shifted; // Packets of two-record connections.
 static volatile LONG64 split_count;
 static size_t known_sites;
+// What the ClientHello being sent took on the wire so far.
+static long long hello_bytes;
+static long long hello_packets;
+
+// Sends a packet that belongs to a ClientHello, counting it.
+static bool send_counted(uint8_t *packet, size_t size, const WINDIVERT_ADDRESS *address,
+                         bool bad_checksum)
+{
+    const bool sent = send_packet(divert, packet, size, address, bad_checksum);
+    if (sent) {
+        hello_bytes += (long long)size;
+        ++hello_packets;
+    }
+    return sent;
+}
 
 bool stop_capture(void)
 {
@@ -72,7 +88,7 @@ static void send_decoy(const Hello *hello, Decoy decoy)
     uint8_t fake[1024];
     const size_t fake_size = make_decoy(hello->first, hello->first_size, decoy, fake);
     if (fake_size) {
-        send_packet(divert, fake, fake_size, hello->first_address, decoy.mode == DECOY_BADSUM);
+        send_counted(fake, fake_size, hello->first_address, decoy.mode == DECOY_BADSUM);
     }
 }
 
@@ -113,11 +129,10 @@ static bool send_shifted(uint8_t *packet, size_t size, const WINDIVERT_ADDRESS *
 {
     const size_t count = shift_outbound(packet, size, record, &shifted);
     if (!count) {
-        return send_packet(divert, packet, size, address, false);
+        return send_counted(packet, size, address, false);
     }
-    return send_packet(divert, shifted.first, shifted.first_size, address, false) &&
-           (count == 1 ||
-            send_packet(divert, shifted.second, shifted.second_size, address, false));
+    return send_counted(shifted.first, shifted.first_size, address, false) &&
+           (count == 1 || send_counted(shifted.second, shifted.second_size, address, false));
 }
 
 // Sends a ClientHello as two TLS records cut where split cut its packet,
@@ -151,6 +166,12 @@ static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
                        const WINDIVERT_ADDRESS *address, const Hello *hello, Options options)
 {
     const Method method = site_method(split.hostname);
+    // The program's own packets: this one, and the held-back start.
+    const long long own_bytes =
+        (long long)size + (hello->send_first ? (long long)hello->first_size : 0);
+    const long long own_packets = hello->send_first ? 2 : 1;
+    hello_bytes = 0;
+    hello_packets = 0;
     bool sent_records;
     if (method == METHOD_RECORD &&
         send_records(packet, size, info, address, hello, &sent_records)) {
@@ -158,6 +179,8 @@ static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
             return false;
         }
         InterlockedIncrement64(&split_count);
+        count_handshake(split.hostname, method, hello_bytes - own_bytes,
+                        hello_packets - own_packets);
         watch_handshake(info, split.hostname, method);
         log_handshake(hello->owner, split.hostname, method, "two TLS records");
         return true;
@@ -165,7 +188,7 @@ static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
     char decoys[96];
     send_decoys(hello, info, method, options, decoys, sizeof decoys);
     if (hello->send_first &&
-        !send_packet(divert, hello->first, hello->first_size, hello->first_address, false)) {
+        !send_counted(hello->first, hello->first_size, hello->first_address, false)) {
         return false;
     }
     // Disorder sends the second half first, which the server reassembles.
@@ -175,16 +198,18 @@ static bool send_hello(uint8_t *packet, size_t size, const PacketInfo *info,
     const size_t sizes[2] = {reverse ? split.second_size : split.first_size,
                              reverse ? split.first_size : split.second_size};
     const bool sent_split = hello->split &&
-                            send_packet(divert, halves[0], sizes[0], address, false) &&
-                            send_packet(divert, halves[1], sizes[1], address, false);
+                            send_counted(halves[0], sizes[0], address, false) &&
+                            send_counted(halves[1], sizes[1], address, false);
     // Also recover with the original if either split send fails. TCP
     // tolerates the duplicate bytes.
-    if (!sent_split && !send_packet(divert, packet, size, address, false)) {
+    if (!sent_split && !send_counted(packet, size, address, false)) {
         return false;
     }
     if (sent_split) {
         InterlockedIncrement64(&split_count);
     }
+    count_handshake(split.hostname, method, hello_bytes - own_bytes,
+                    hello_packets - own_packets);
     watch_handshake(info, split.hostname, method);
     char action[128];
     snprintf(action, sizeof action, "%s%s%s",
@@ -251,6 +276,25 @@ static bool forward_https(uint8_t *packet, size_t size, const PacketInfo *info,
     }
     const Hello hello = {packet, size, address, false, true, &owner};
     return send_hello(packet, size, info, address, &hello, options);
+}
+
+// Logs each used method's counts since the program started.
+static void log_method_stats(void)
+{
+    MethodStats stats[METHOD_COUNT];
+    describe_methods(stats);
+    for (int method = 0; method < METHOD_COUNT; ++method) {
+        const MethodStats *counts = &stats[method];
+        if (!counts->handshakes) {
+            continue;
+        }
+        log_message(LOG_INFO,
+                    "%s: %llu handshakes, %llu answered (typically in %u ms), %llu blocked, "
+                    "%llu bytes in %llu packets sent beyond the programs' own",
+                    method_name((Method)method), counts->handshakes, counts->answered,
+                    counts->typical_ms, counts->blocked, counts->extra_bytes,
+                    counts->extra_packets);
+    }
 }
 
 static void describe_options(Options options, const char *stop_hint)
@@ -394,6 +438,7 @@ static int run_capture(Options options, const char *stop_hint)
     if (stop_reply_capture()) {
         result = 1;
     }
+    log_method_stats();
     if (quic != INVALID_HANDLE_VALUE) {
         WinDivertClose(quic);
     }

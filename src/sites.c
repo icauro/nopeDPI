@@ -12,7 +12,8 @@ typedef struct {
     char name[254];
     Method method;
     bool learned;         // Saved to the learned file.
-    bool exhausted;       // The strongest method already failed.
+    bool exhausted;       // Every method failed once, so it started over.
+    unsigned failures;    // Blocked handshakes in a row with the method.
     bool preset;          // Listed in the presets, with preset_method.
     Method preset_method;
 } Site;
@@ -192,6 +193,19 @@ Method site_method(const char *hostname)
     return method;
 }
 
+void site_name(const char *hostname, char name[254])
+{
+    AcquireSRWLockShared(&lock);
+    const Site *site = find_site(hostname);
+    if (site) {
+        strcpy(name, site->name);
+    }
+    ReleaseSRWLockShared(&lock);
+    if (!site) {
+        site_key(hostname, name);
+    }
+}
+
 // Rewrites the learned file. Call with the lock held.
 static void save_learned(void)
 {
@@ -227,21 +241,37 @@ Escalation escalate_site(const char *hostname, Method failed, Method *next)
         }
     }
     if (site && site->method == failed) {
-        if (failed + 1 < METHOD_COUNT) {
-            site->method = (Method)(failed + 1);
+        *next = failed;
+        if (++site->failures < FAILURES_TO_ESCALATE) {
+            result = SITE_COUNTED;
+        } else {
+            site->failures = 0;
             site->learned = true;
+            if (failed + 1 < METHOD_COUNT) {
+                site->method = (Method)(failed + 1);
+                result = SITE_ESCALATED;
+            } else {
+                site->method = METHOD_SPLIT;
+                result = site->exhausted ? SITE_RESTARTED : SITE_EXHAUSTED;
+                site->exhausted = true;
+            }
             *next = site->method;
             save_learned();
-            InterlockedIncrement(&changes);
-            result = SITE_ESCALATED;
-        } else if (!site->exhausted) {
-            site->exhausted = true;
-            result = SITE_EXHAUSTED;
             InterlockedIncrement(&changes);
         }
     }
     ReleaseSRWLockExclusive(&lock);
     return result;
+}
+
+void site_answered(const char *hostname, Method method)
+{
+    AcquireSRWLockExclusive(&lock);
+    Site *site = fixed ? NULL : find_site(hostname);
+    if (site && site->method == method) {
+        site->failures = 0;
+    }
+    ReleaseSRWLockExclusive(&lock);
 }
 
 size_t list_sites(char (*names)[254], size_t capacity)
@@ -286,6 +316,7 @@ bool set_site_method(const char *name, Method method)
         site->method = method;
         site->learned = true;
         site->exhausted = false;
+        site->failures = 0;
         save_learned();
         InterlockedIncrement(&changes);
     }
@@ -306,6 +337,7 @@ bool forget_site(const char *name)
             site->method = site->preset_method;
             site->learned = false;
             site->exhausted = false;
+            site->failures = 0;
         } else {
             sites[i] = sites[--site_count];
         }
