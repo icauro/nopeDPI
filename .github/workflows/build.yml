@@ -83,7 +83,8 @@ jobs:
                     "$out/WinDivert64.sys", "$out/presets.txt", README.md, toolchain.txt $folder
           Copy-Item .builds/dependencies/WinDivert-2.2.2-A/LICENSE "$folder/WinDivert-LICENSE.txt"
           if (Test-Path LICENSE) { Copy-Item LICENSE $folder }
-          Compress-Archive "$folder/*" "dist/$name.zip"
+          # The zip holds one folder, so extracting it never scatters files.
+          Compress-Archive $folder "dist/$name.zip"
           Push-Location dist
           $files = @("$name.zip") + (Get-ChildItem $name -File | ForEach-Object { "$name/$($_.Name)" })
           $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } |
