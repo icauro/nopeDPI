@@ -6,3 +6,7 @@
 **/__pycache__/
 *.py[cod]
 .vscode/settings.json
+
+# Local agent guidance, kept out of the repository
+/_dev_guide/
+/AGENTS.md
