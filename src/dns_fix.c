@@ -6,12 +6,12 @@
 #include <iphlpapi.h>
 #include <windns.h>
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "divert.h"
 #include "doh.h"
+#include "log.h"
 #include "sites.h"
 
 typedef struct {
@@ -25,6 +25,9 @@ static const DnsFamily quad9[] = {
 };
 
 enum { MAX_ADDRESSES = 16, MAX_CHECKS = 16 };
+
+#define FIX_DNS_HINT                                                                       \
+    "Switch to Quad9 DNS over HTTPS with nopeDPI --fix-dns or the tray menu's DNS item."
 
 typedef struct {
     char hostname[254];
@@ -92,25 +95,28 @@ static DWORD WINAPI run_check(void *context)
     return 0;
 }
 
-static void describe_answers(const IpAddress *addresses, size_t count)
+// Writes up to three addresses, or "nothing".
+static void describe_answers(const IpAddress *addresses, size_t count, char text[160])
 {
-    if (!count) {
-        fputs("nothing", stdout);
-    }
+    strcpy(text, count ? "" : "nothing");
     for (size_t i = 0; i < count && i < 3; ++i) {
-        char text[46];
-        format_address(addresses[i].ipv6, addresses[i].address, text);
-        printf("%s%s", i ? ", " : "", text);
+        char address[46];
+        format_address(addresses[i].ipv6, addresses[i].address, address);
+        if (i) {
+            strcat(text, ", ");
+        }
+        strcat(text, address);
     }
 }
 
-static void describe_check(const DnsCheck *check)
+static void describe_check(const DnsCheck *check, const char *joiner)
 {
-    printf("  %s: Windows DNS answers ", check->hostname);
-    describe_answers(check->system, check->system_count);
-    fputs(", encrypted DNS answers ", stdout);
-    describe_answers(check->doh, check->doh_count);
-    puts(".");
+    char system[160];
+    char doh[160];
+    describe_answers(check->system, check->system_count, system);
+    describe_answers(check->doh, check->doh_count, doh);
+    log_message(LOG_INFO, "  %s: Windows DNS answers %s,%s encrypted DNS answers %s.",
+                check->hostname, system, joiner, doh);
 }
 
 // Checks the known sites in parallel. Returns how many look faked; those
@@ -180,7 +186,7 @@ static bool for_each_connected_adapter(AdapterAction action)
     }
     free(adapters);
     if (!found) {
-        fputs("No connected network adapter found.\n", stderr);
+        log_message(LOG_ERROR, "No connected network adapter found.");
     }
     return ok && found;
 }
@@ -229,14 +235,23 @@ static bool set_servers(GUID guid, const DnsFamily *family, bool encrypt)
     return SetInterfaceDnsSettings(guid, &plain) == NO_ERROR;
 }
 
+static void report_adapter(const IP_ADAPTER_ADDRESSES *adapter, const char *result)
+{
+    char name[256];
+    if (!WideCharToMultiByte(CP_UTF8, 0, adapter->FriendlyName, -1, name, sizeof name, NULL,
+                             NULL)) {
+        strcpy(name, "An adapter");
+    }
+    log_message(LOG_INFO, "  %s: %s", name, result);
+}
+
 static bool use_quad9(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
 {
     bool ok = true;
     for (size_t i = 0; i < sizeof quad9 / sizeof quad9[0]; ++i) {
         ok = set_servers(guid, &quad9[i], true) && ok;
     }
-    printf("  %ls: %s\n", adapter->FriendlyName,
-           ok ? "now uses Quad9 DNS" : "could not be changed");
+    report_adapter(adapter, ok ? "now uses Quad9 DNS" : "could not be changed");
     return ok;
 }
 
@@ -247,52 +262,41 @@ static bool use_network_dns(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
         const DnsFamily automatic = {i == 1, L""};
         ok = set_servers(guid, &automatic, false) && ok;
     }
-    printf("  %ls: %s\n", adapter->FriendlyName,
-           ok ? "uses the network's DNS again" : "could not be changed");
+    report_adapter(adapter, ok ? "uses the network's DNS again" : "could not be changed");
     return ok;
 }
 
-static bool interactive_console(void)
-{
-    DWORD mode;
-    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode);
-}
-
-void offer_dns_fix(void)
+bool offer_dns_fix(AskUser ask)
 {
     DnsCheck checks[MAX_CHECKS];
     const size_t fake = find_fake_answers(checks, MAX_CHECKS);
     if (!fake) {
-        return;
+        return false;
     }
-    puts("Your DNS answers these sites differently from encrypted DNS. The answers\n"
-         "probably lead to a block page that no split can get past:");
+    log_message(LOG_NOTICE,
+                "Your DNS answers %zu known site%s differently from encrypted DNS. The\n"
+                "answers probably lead to a block page that no split can get past:",
+                fake, fake == 1 ? "" : "s");
     for (size_t i = 0; i < fake; ++i) {
-        describe_check(&checks[i]);
+        describe_check(&checks[i], "");
     }
-    if (!interactive_console()) {
-        puts("Run nopeDPI --fix-dns, or turn on secure DNS (DNS over HTTPS).");
-        return;
-    }
-    fputs("Switch your network adapters to Quad9 DNS (9.9.9.9) with DNS over\n"
-          "HTTPS? Run nopeDPI --restore-dns to undo. [y/N] ",
-          stdout);
-    fflush(stdout);
-    char answer[16];
-    if (!fgets(answer, sizeof answer, stdin) || (answer[0] != 'y' && answer[0] != 'Y')) {
-        puts("DNS left unchanged.");
-        return;
+    if (!ask || !ask("Your DNS gives faked answers for blocked sites.\n\n"
+                     "Switch your network adapters to Quad9 DNS (9.9.9.9) with DNS over "
+                     "HTTPS? You can switch back later.")) {
+        log_message(LOG_INFO, "DNS left unchanged. " FIX_DNS_HINT);
+        return true;
     }
     if (fix_dns()) {
         run_check(&checks[0]);
         if (looks_fake(&checks[0])) {
-            printf("%s still resolves differently. Check your router or VPN settings.\n",
-                   checks[0].hostname);
+            log_message(LOG_NOTICE,
+                        "%s still resolves differently. Check your router or VPN settings.",
+                        checks[0].hostname);
         } else {
-            puts("DNS now answers correctly. Restart your browser and apps.");
+            log_message(LOG_NOTICE, "DNS now answers correctly. Restart your browser and apps.");
         }
     }
-    fflush(stdout);
+    return true;
 }
 
 bool fix_dns(void)
@@ -314,18 +318,15 @@ static DWORD WINAPI report_site_dns(void *context)
     DnsCheck *check = context;
     run_check(check);
     if (looks_fake(check)) {
-        printf("%s: Windows DNS answers ", check->hostname);
-        describe_answers(check->system, check->system_count);
-        fputs(", but encrypted DNS answers ", stdout);
-        describe_answers(check->doh, check->doh_count);
-        puts(".\n  DNS probably sends it to a block page. Run nopeDPI --fix-dns to\n"
-             "  switch to Quad9 DNS over HTTPS.");
+        log_message(LOG_NOTICE, "%s: DNS probably sends it to a block page.", check->hostname);
+        describe_check(check, " but");
+        log_message(LOG_INFO, "  " FIX_DNS_HINT);
     } else if (check->doh_count) {
-        printf("%s: DNS answers match encrypted DNS, so the network may block the\n"
-               "  server's address itself.\n",
-               check->hostname);
+        log_message(LOG_NOTICE,
+                    "%s: DNS answers match encrypted DNS, so the network may block the\n"
+                    "  server's address itself.",
+                    check->hostname);
     }
-    fflush(stdout);
     free(check);
     return 0;
 }

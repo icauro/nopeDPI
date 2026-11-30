@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "log.h"
+
 enum {
     MAX_RECORD_FLOWS = 64,
     IDLE_TIME_MS = 600000, // Browsers close idle connections well before this.
@@ -97,8 +99,9 @@ static DWORD WINAPI relay_flow(void *context)
         PacketInfo info;
         const bool parsed = parse_packet(packet, size, &info);
         if (!send_rewritten(handle, packet, size, &address, &record, out)) {
-            fprintf(stderr, "Rewriting a two-record connection failed (Windows error %lu).\n",
-                    GetLastError());
+            log_message(LOG_ERROR,
+                        "Rewriting a two-record connection failed (Windows error %lu).",
+                        GetLastError());
         }
         if (parsed) {
             fin_out |= info.fin && address.Outbound;

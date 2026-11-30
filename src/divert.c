@@ -1,7 +1,8 @@
 #include "divert.h"
 
-#include <stdio.h>
 #include <string.h>
+
+#include "log.h"
 
 bool parse_packet(const uint8_t *packet, size_t size, PacketInfo *result)
 {
@@ -100,10 +101,8 @@ HANDLE open_divert(const char *filter, UINT64 flags, const char *name)
     const HANDLE handle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, flags);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        fprintf(stderr, "Opening %s failed (Windows error %lu).\n", name, error);
-        if (error == ERROR_ACCESS_DENIED) {
-            fputs("Run from an elevated terminal.\n", stderr);
-        }
+        log_message(LOG_ERROR, "Opening %s failed (Windows error %lu).%s", name, error,
+                    error == ERROR_ACCESS_DENIED ? "\nRun nopeDPI as administrator." : "");
     }
     return handle;
 }

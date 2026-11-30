@@ -31,17 +31,28 @@ add_compile_options("$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic>")
 add_compile_definitions("$<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS>")
 add_link_options(-fuse-ld=lld)
 
-# Parsing and console helpers shared by the program and the tests.
-add_library(nopedpi_common STATIC src/console.c src/hostname.c src/packet.c src/sites.c
-    src/doh.c)
+# Parsing, logging and console helpers shared by the programs and the tests.
+add_library(nopedpi_common STATIC src/console.c src/hostname.c src/log.c src/packet.c
+    src/sites.c src/doh.c)
 target_include_directories(nopedpi_common PUBLIC src)
 target_link_libraries(nopedpi_common PUBLIC winhttp)
 
-add_executable(nopeDPI src/main.c src/divert.c src/dns_fix.c src/flows.c src/replies.c
-    src/owner.c src/records.c)
-target_link_libraries(nopeDPI PRIVATE nopedpi_common WinDivert iphlpapi dnsapi)
-# WinDivert needs administrator rights, so the embedded manifest asks for them.
-target_link_options(nopeDPI PRIVATE "LINKER:/MANIFESTUAC:level='requireAdministrator'")
+# The capture loop and DNS checks that the console and tray programs share.
+add_library(nopedpi_capture STATIC src/capture.c src/divert.c src/dns_fix.c src/flows.c
+    src/replies.c src/owner.c src/records.c)
+target_link_libraries(nopedpi_capture PUBLIC nopedpi_common WinDivert iphlpapi dnsapi)
+
+add_executable(nopeDPI src/main.c)
+add_executable(nopeDPI-tray WIN32 src/tray.c src/tray_window.c src/tray_log.c
+    src/autostart.c)
+target_link_libraries(nopeDPI PRIVATE nopedpi_capture)
+target_compile_definitions(nopeDPI-tray PRIVATE UNICODE _UNICODE)
+target_link_libraries(nopeDPI-tray PRIVATE nopedpi_capture comctl32 uxtheme taskschd ole32 oleaut32
+    secur32)
+# WinDivert needs administrator rights, so the embedded manifests ask for them.
+foreach(program IN ITEMS nopeDPI nopeDPI-tray)
+    target_link_options(${program} PRIVATE "LINKER:/MANIFESTUAC:level='requireAdministrator'")
+endforeach()
 add_custom_command(TARGET nopeDPI POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${WINDIVERT_ROOT}/x64/WinDivert.dll"

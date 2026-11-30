@@ -1,10 +1,10 @@
 #include "replies.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #include "dns_fix.h"
 #include "filter.h"
+#include "log.h"
 #include "packet.h"
 
 enum {
@@ -70,17 +70,17 @@ static void report_blocked(const Watch *watch, const char *reason)
     Method next;
     switch (escalate_site(watch->hostname, watch->method, &next)) {
     case SITE_ESCALATED:
-        printf("%s: %s with %s. Using %s for this site from now on.\n", watch->hostname,
-               reason, method_name(watch->method), method_name(next));
+        log_message(LOG_NOTICE, "%s: %s with %s. Using %s for this site from now on.",
+                    watch->hostname, reason, method_name(watch->method), method_name(next));
         break;
     case SITE_EXHAUSTED:
-        printf("%s: %s with every method. Checking its DNS.\n", watch->hostname, reason);
+        log_message(LOG_NOTICE, "%s: %s with every method. Checking its DNS.",
+                    watch->hostname, reason);
         check_site_dns(watch->hostname);
         break;
     case SITE_UNCHANGED:
-        return;
+        break;
     }
-    fflush(stdout);
 }
 
 void report_timeouts(void)
@@ -183,6 +183,14 @@ static DWORD WINAPI receive_replies(void *context)
     return GetLastError();
 }
 
+void count_replies(unsigned long long *answered, unsigned long long *failed)
+{
+    AcquireSRWLockShared(&lock);
+    *answered = server_hellos;
+    *failed = blocked;
+    ReleaseSRWLockShared(&lock);
+}
+
 int start_reply_capture(void)
 {
     // Clone replies for observation. The original packets go to Windows.
@@ -193,8 +201,8 @@ int start_reply_capture(void)
     }
     worker = CreateThread(NULL, 0, receive_replies, receiver, 0, NULL);
     if (!worker) {
-        fprintf(stderr, "Creating inbound capture thread failed (Windows error %lu).\n",
-                GetLastError());
+        log_message(LOG_ERROR, "Creating inbound capture thread failed (Windows error %lu).",
+                    GetLastError());
         WinDivertClose(receiver);
         return 1;
     }
@@ -205,7 +213,8 @@ int stop_reply_capture(void)
 {
     const BOOL shutdown = WinDivertShutdown(receiver, WINDIVERT_SHUTDOWN_RECV);
     if (!shutdown) {
-        fprintf(stderr, "Stopping inbound capture failed (Windows error %lu).\n", GetLastError());
+        log_message(LOG_ERROR, "Stopping inbound capture failed (Windows error %lu).",
+                    GetLastError());
         WinDivertClose(receiver);
     }
     WaitForSingleObject(worker, INFINITE);
@@ -216,10 +225,15 @@ int stop_reply_capture(void)
         WinDivertClose(receiver);
     }
 
-    printf("Handshakes answered with a TLS ServerHello: %llu\n"
-           "Handshakes blocked by a reset or no answer: %llu\n", server_hellos, blocked);
+    unsigned long long answered;
+    unsigned long long failed;
+    count_replies(&answered, &failed);
+    log_message(LOG_INFO,
+                "Handshakes answered with a TLS ServerHello: %llu\n"
+                "Handshakes blocked by a reset or no answer: %llu",
+                answered, failed);
     if (shutdown && error != ERROR_NO_DATA) {
-        fprintf(stderr, "Inbound capture ended early (Windows error %lu).\n", error);
+        log_message(LOG_ERROR, "Inbound capture ended early (Windows error %lu).", error);
         return 1;
     }
     return shutdown ? 0 : 1;

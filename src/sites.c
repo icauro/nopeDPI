@@ -7,24 +7,26 @@
 
 #include "hostname.h"
 
-enum { MAX_SITES = 1024 };
 
 typedef struct {
     char name[254];
     Method method;
-    bool learned;   // Saved to the learned file.
-    bool exhausted; // The strongest method already failed.
+    bool learned;         // Saved to the learned file.
+    bool exhausted;       // The strongest method already failed.
+    bool preset;          // Listed in the presets, with preset_method.
+    Method preset_method;
 } Site;
 
 static const char *const method_names[METHOD_COUNT] = {"split", "ttl", "fake", "disorder",
                                                                  "record"};
 
 static SRWLOCK lock = SRWLOCK_INIT;
-static Site sites[MAX_SITES];
+static Site sites[SITE_LIMIT];
 static size_t site_count;
 static wchar_t learned_file[MAX_PATH];
 static bool fixed;
 static Method fixed_method;
+static volatile LONG changes; // Counts changes to the site list.
 
 const char *method_name(Method method)
 {
@@ -111,7 +113,7 @@ static Site *add_site(const char *name)
             return &sites[i];
         }
     }
-    if (site_count == MAX_SITES) {
+    if (site_count == SITE_LIMIT) {
         return NULL;
     }
     Site *site = &sites[site_count++];
@@ -144,6 +146,10 @@ static void load_file(const wchar_t *path, bool learned)
         if (site) {
             site->method = method;
             site->learned = learned;
+            if (!learned) {
+                site->preset = true;
+                site->preset_method = method;
+            }
         }
     }
     fclose(file);
@@ -157,6 +163,7 @@ size_t load_sites(const wchar_t *presets_path, const wchar_t *learned_path)
     load_file(learned_path, true);
     wcsncpy(learned_file, learned_path, MAX_PATH - 1);
     const size_t count = site_count;
+    InterlockedIncrement(&changes);
     ReleaseSRWLockExclusive(&lock);
     return count;
 }
@@ -166,6 +173,13 @@ void fix_method(Method method)
     AcquireSRWLockExclusive(&lock);
     fixed = true;
     fixed_method = method;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void learn_methods(void)
+{
+    AcquireSRWLockExclusive(&lock);
+    fixed = false;
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -218,10 +232,12 @@ Escalation escalate_site(const char *hostname, Method failed, Method *next)
             site->learned = true;
             *next = site->method;
             save_learned();
+            InterlockedIncrement(&changes);
             result = SITE_ESCALATED;
         } else if (!site->exhausted) {
             site->exhausted = true;
             result = SITE_EXHAUSTED;
+            InterlockedIncrement(&changes);
         }
     }
     ReleaseSRWLockExclusive(&lock);
@@ -237,4 +253,67 @@ size_t list_sites(char (*names)[254], size_t capacity)
     }
     ReleaseSRWLockShared(&lock);
     return count;
+}
+
+unsigned long site_changes(void)
+{
+    return (unsigned long)InterlockedCompareExchange(&changes, 0, 0);
+}
+
+size_t describe_sites(SiteInfo *infos, size_t capacity)
+{
+    AcquireSRWLockShared(&lock);
+    size_t count = 0;
+    for (; count < site_count && count < capacity; ++count) {
+        const Site *site = &sites[count];
+        SiteInfo *info = &infos[count];
+        strcpy(info->name, site->name);
+        info->method = site->method;
+        info->learned = site->learned;
+        info->exhausted = site->exhausted;
+        info->preset = site->preset;
+        info->preset_method = site->preset_method;
+    }
+    ReleaseSRWLockShared(&lock);
+    return count;
+}
+
+bool set_site_method(const char *name, Method method)
+{
+    AcquireSRWLockExclusive(&lock);
+    Site *site = add_site(name);
+    if (site) {
+        site->method = method;
+        site->learned = true;
+        site->exhausted = false;
+        save_learned();
+        InterlockedIncrement(&changes);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return site != NULL;
+}
+
+bool forget_site(const char *name)
+{
+    AcquireSRWLockExclusive(&lock);
+    bool forgotten = false;
+    for (size_t i = 0; i < site_count; ++i) {
+        Site *site = &sites[i];
+        if (_stricmp(site->name, name) != 0 || !site->learned) {
+            continue;
+        }
+        if (site->preset) {
+            site->method = site->preset_method;
+            site->learned = false;
+            site->exhausted = false;
+        } else {
+            sites[i] = sites[--site_count];
+        }
+        save_learned();
+        InterlockedIncrement(&changes);
+        forgotten = true;
+        break;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return forgotten;
 }

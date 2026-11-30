@@ -57,6 +57,47 @@ address, hostname, and method for each handshake. Use Ctrl+C to stop and
 see how many handshakes were split, answered with a TLS ServerHello, or
 blocked.
 
+### Tray program
+
+`nopeDPI-tray.exe`, in the same folder, does the same filtering with a
+window and an icon in the notification area instead of a console window.
+Double-click it and accept the UAC prompt. It shows no notifications or
+questions. Closing the window keeps nopeDPI running; click the icon to
+open it again. The window has four tabs:
+
+- **Status**: whether nopeDPI is filtering, how many handshakes were split,
+  answered and blocked, and a button to pause or resume. Below that, what
+  the DNS check found, with buttons to switch to Quad9 DNS over HTTPS, go
+  back to the network's DNS, or check again. The program checks DNS at
+  startup and after each switch without changing it on its own. **Exit
+  nopeDPI** stops filtering and closes the program.
+- **Sites**: every site from `presets.txt` and `learned.txt`, with its
+  method, where the method came from, and whether it stayed blocked with
+  every method. Select a site to give it another method, which is saved to
+  `learned.txt`, or choose **Start over** to remove a learned site and go
+  back to its preset method or a split. Sites not listed get a split.
+- **Settings**: **Block QUIC**, **Send decoys before voice and video calls**,
+  **Start with Windows** and **Method** (learn per site, or one method for
+  every site), the same as the console options. Changes apply at once and
+  are kept in `HKCU\Software\nopeDPI`.
+- **Log**: every message the console version prints, with times.
+
+The icon is green while filtering, grey while paused, and red after an
+error, and shows how many handshakes were blocked (N while none were, 99+
+past 99). Right-click it for a menu with the same controls; toggles keep
+the menu open, and **DNS** reads **DNS (faked answers found)** when the
+check found faked answers.
+
+**Start with Windows** creates or removes a Task Scheduler task named
+`nopeDPI` that starts the tray program with administrator rights when you
+sign in, without a UAC prompt or window. Run `nopeDPI-tray.exe --background`
+yourself to start it the same way.
+
+Only one copy of either program can filter at a time. Starting the tray
+program again opens the running copy's window. While the console version
+runs, the icon stays red; close the console version and choose **Start
+filtering**.
+
 ### How nopeDPI picks a method
 
 Every handshake is split inside its hostname. nopeDPI then watches for the

@@ -18,6 +18,9 @@ void report_timeouts(void);
 // Returns a decoy TTL that expires before the packet's destination, or zero
 // when the hop count is unknown or too small.
 uint8_t decoy_ttl(const PacketInfo *info);
+// Counts the watched handshakes answered with a ServerHello and those found
+// blocked, since the program started.
+void count_replies(unsigned long long *answered, unsigned long long *failed);
 int stop_reply_capture(void);
 
 #endif
