@@ -49,36 +49,45 @@ Open a blocked site, in its app or a browser, and try a fresh connection.
 An unauthenticated browser check is to open
 `https://discord.com/api/v10/gateway`. The window has four tabs:
 
-- **Status**: whether nopeDPI is filtering, how many handshakes were split,
-  answered and blocked, and a button to pause or resume. Below that, the
-  DNS each connected network adapter uses (Quad9, Cloudflare, the network's
-  or other servers) and whether it is encrypted with DNS over HTTPS, with
-  buttons to switch to Quad9 or Cloudflare DNS over HTTPS or back to the
-  network's DNS. The button for the DNS already in use is off. A last line
-  says whether blocked sites get faked DNS answers, with **Check sites** to
-  check again. The program checks at startup and after each switch without
-  changing DNS on its own. A table then shows, for each method since
-  nopeDPI started, how many handshakes used it, how many the server
-  answered or a censor blocked, the typical time from ClientHello to
-  ServerHello, and how much nopeDPI sent per handshake beyond the program's
-  own packets. **Exit nopeDPI** stops filtering and closes the program.
+- **Status**: whether nopeDPI is on, how many connections it helped and
+  how many of them opened or were blocked, and a button to pause or resume.
+  Below that, the DNS each connected network adapter uses (Quad9,
+  Cloudflare, the network's or other servers) and whether it is encrypted
+  with DNS over HTTPS, with buttons to switch to Quad9 or Cloudflare DNS
+  over HTTPS or back to the network's DNS. The button for the DNS already in
+  use is off. A last line says whether blocked sites get faked DNS answers,
+  with **Check again** to check again. The program checks at startup and
+  after each switch without changing DNS on its own. A table then shows,
+  for each method since nopeDPI started, how many connections used it
+  (**Used**), how many the site answered (**Opened**) or a censor blocked,
+  the typical wait from ClientHello to ServerHello, and how much nopeDPI
+  sent per connection beyond the program's own packets (**Extra data**).
+  **Exit nopeDPI** stops filtering and closes the program.
 - **Sites**: every site from `presets.txt` and `learned.txt`, and every
-  other site seen since nopeDPI started, with its method, where the method
-  came from, its handshakes, how many were blocked, the typical time to a
-  ServerHello, and whether it started over after every method failed. Select a site to give it another method, which is saved to
-  `learned.txt`, or choose **Start over** to remove a learned site and go
-  back to its preset method or a split. Sites not listed get a split.
-- **Settings**: **Block QUIC**, **Send decoys before voice and video calls**,
-  **Start with Windows** and **Method** (learn per site, or one method for
+  other site seen since nopeDPI started, with its method, why it has that
+  method (**Built-in**, **Learned** or **Default**), its connections, how
+  many were blocked, the typical wait for a ServerHello, and whether it
+  tried every method and started over. Select a site to give it another
+  method, which is saved to `learned.txt`, or choose **Reset site** to
+  remove a learned site and go back to its preset method or a split. Sites
+  not listed get a split.
+- **Settings**: **Make browsers use connections nopeDPI can help (block
+  QUIC)**, **Help voice and video calls connect**, **Start with Windows**
+  and **How to hide site names** (automatic per site, or one method for
   every site), the same as the console version's options. Changes apply at
   once and are kept in `HKCU\Software\nopeDPI`.
 - **Log**: every message the console version prints, with times.
 
+Hover a label, button, column title or row for a longer explanation. The
+window names the methods **Split**, **Split + decoy**, **Split + all
+decoys**, **Reversed + all decoys** and **Two records**; files and
+command-line options use `split`, `ttl`, `fake`, `disorder` and `record`.
+
 The icon is green while filtering, grey while paused, and red after an
 error, and shows how many handshakes were blocked (N while none were, 99+
 past 99). Right-click it for a menu with the same controls; toggles keep
-the menu open, and **DNS** reads **DNS (faked answers found)** when the
-check found faked answers.
+the menu open, and **DNS** reads **DNS (your network fakes answers)** when
+the check found faked answers.
 
 **Start with Windows** creates or removes a Task Scheduler task named
 `nopeDPI` that starts nopeDPI with administrator rights when you sign in,
@@ -102,7 +111,7 @@ times and extra traffic per method as the window.
 Only one copy of either program can filter at a time. Starting
 `nopeDPI.exe` again opens the running copy's window. While the console
 version runs, the icon stays red; close the console version and choose
-**Start filtering**.
+**Try again**.
 
 ### How nopeDPI picks a method
 
@@ -157,7 +166,7 @@ to need more than a split, so they work on the first try. nopeDPI saves
 what it learns to `learned.txt` in the same folder, which wins over the
 presets. Both use `site method` lines. An entry covers the site and its
 subdomains, and the longest match wins. Delete a line from `learned.txt` to
-start that site over, or use **Start over** on the Sites tab.
+start that site over, or use **Reset site** on the Sites tab.
 
 Add `--method=NAME` to use one method for every site without learning, and
 `--ttl=N` to send TTL decoys that expire after N hops instead of measuring.

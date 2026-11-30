@@ -30,13 +30,31 @@ enum {
 
 const COLORREF state_colors[STATE_COUNT] = {RGB(22, 128, 61), RGB(110, 110, 110),
                                             RGB(196, 43, 28)};
-const wchar_t *const method_labels[METHOD_COUNT] = {L"Split", L"TTL decoy", L"All decoys",
-                                                    L"Disorder", L"Two TLS records"};
+const wchar_t *const method_labels[METHOD_COUNT] = {
+    L"Split", L"Split + decoy", L"Split + all decoys", L"Reversed + all decoys", L"Two records"};
+static const wchar_t *const method_tips[METHOD_COUNT] = {
+    L"The lightest method. Cuts the site's name in the connection's first message into two "
+    L"packets, so a simple filter cannot read it. Costs one small extra packet.",
+    L"Sends a fake first message for www.microsoft.com that runs out just before it reaches "
+    L"the site (a short TTL), so only the censor sees it. Then the split.",
+    L"Sends several fake first messages the site throws away: one that runs out early, one "
+    L"with a broken checksum and one out of order. Then the split.",
+    L"Like Split + all decoys, but sends the second piece before the first. The site puts "
+    L"them back in order; some filters cannot.",
+    L"The strongest method. Packs the first message as two TLS records cut inside the site's "
+    L"name, for filters that put packets back together. nopeDPI then handles every packet of "
+    L"that connection, and a few servers refuse it."};
 _Static_assert(METHOD_COUNT == 5, "Give every method a label.");
 
 static const wchar_t window_class[] = L"nopeDPI.Window";
 static const wchar_t page_class[] = L"nopeDPI.Page";
 static const wchar_t *const tab_names[TAB_COUNT] = {L"Status", L"Sites", L"Settings", L"Log"};
+
+static const wchar_t sources_tip[] =
+    L"Built-in: on nopeDPI's list of sites known to need more than a split (presets.txt).\n"
+    L"Learned: nopeDPI moved it to a stronger method after it kept getting blocked, or you "
+    L"chose its method. Saved in learned.txt.\n"
+    L"Default: on no list, so it gets a split.";
 
 static HWND window;
 static HWND commands; // Receives the commands that the controls send.
@@ -54,6 +72,7 @@ static HWND closing_note, exit_button;
 static HWND quic_box, decoys_box, autostart_box, method_label, method_list, settings_note;
 static HWND sites_note, site_list, site_method_label, site_method_list, forget_button;
 static HWND log_view;
+static HWND tips; // Shows the longer explanations on hover.
 static HFONT text_font, heading_font, state_font, mark_font;
 static UINT dpi = 96;
 static Tab shown_tab = TAB_STATUS;
@@ -144,6 +163,8 @@ static void make_fonts(void)
     }
     SendMessageW(dns_heading, WM_SETFONT, (WPARAM)heading_font, FALSE);
     SendMessageW(methods_heading, WM_SETFONT, (WPARAM)heading_font, FALSE);
+    SendMessageW(tips, WM_SETFONT, (WPARAM)text_font, FALSE);
+    SendMessageW(tips, TTM_SETMAXTIPWIDTH, 0, scale(380));
     set_log_dpi(dpi);
     for (size_t i = 0; i < sizeof old / sizeof old[0]; ++i) {
         if (old[i]) {
@@ -161,30 +182,86 @@ static void place(HWND control, int x, int y, int width, int height)
 // last column of each takes the width the others leave.
 enum { SITE_COLUMNS = 7, METHOD_COLUMNS = 6 };
 static const wchar_t *const site_column_names[SITE_COLUMNS] = {
-    L"Site", L"Method", L"Source", L"Handshakes", L"Blocked", L"Typical time", L"Note"};
-static const int site_column_widths[SITE_COLUMNS - 1] = {160, 105, 140, 85, 65, 90};
+    L"Site", L"Method", L"Why", L"Connections", L"Blocked", L"Typical wait", L"Note"};
+static const wchar_t *const site_column_tips[SITE_COLUMNS] = {
+    L"The name the site's owner registered. It covers its subdomains too, such as "
+    L"cdn.example.com for example.com.",
+    L"How nopeDPI hides this site's name from the censor. Hover a row for what the method "
+    L"does.",
+    sources_tip,
+    L"Connections to this site since nopeDPI started.",
+    L"Connections the network cut or left unanswered for 4 seconds. Two in a row move the "
+    L"site to a stronger method.",
+    L"The usual time from asking the site to connect to its first answer (the median of the "
+    L"latest 32). It includes the distance to the site's server.",
+    L"Tried every method means the site was blocked with all of them, so nopeDPI started "
+    L"over with a split. Its DNS may be faked: see the DNS section on the Status tab."};
+static const unsigned site_numbers = 1u << 3 | 1u << 4 | 1u << 5; // Right-aligned columns.
+static const int site_column_widths[SITE_COLUMNS - 1] = {160, 150, 80, 85, 65, 95};
 static const wchar_t *const method_column_names[METHOD_COLUMNS] = {
-    L"Method", L"Handshakes", L"Answered", L"Blocked", L"Typical time", L"Extra per handshake"};
-static const int method_column_widths[METHOD_COLUMNS - 1] = {140, 90, 80, 70, 90};
+    L"Method", L"Used", L"Opened", L"Blocked", L"Typical wait", L"Extra data"};
+static const wchar_t *const method_column_tips[METHOD_COLUMNS] = {
+    L"The ways nopeDPI can hide a site's name, from lightest to strongest. Hover a row for "
+    L"what each does.",
+    L"Connections that used this method.",
+    L"Connections the site answered, so the method worked.",
+    L"Connections the network cut or left unanswered for 4 seconds.",
+    L"The usual time from asking a site to connect to its first answer (the median of the "
+    L"latest 32). It includes the distance to each site's server, so compare methods on "
+    L"the same site rather than here.",
+    L"What nopeDPI sends per connection on top of the app's own data. A few hundred bytes is "
+    L"tiny next to a web page."};
+static const unsigned method_numbers = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4;
+static const int method_column_widths[METHOD_COLUMNS - 1] = {170, 70, 70, 70, 95};
 
-static HWND add_table(Tab tab, int id, const wchar_t *const *names, int columns, DWORD style)
+// Adds a tooltip to a control. Labels need SS_NOTIFY to notice the mouse.
+static void add_tip(HWND control, const wchar_t *text)
+{
+    TTTOOLINFOW tool = {.cbSize = sizeof tool,
+                        .uFlags = TTF_IDISHWND | TTF_SUBCLASS,
+                        .hwnd = GetParent(control),
+                        .uId = (UINT_PTR)control,
+                        .lpszText = (wchar_t *)text};
+    SendMessageW(tips, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+}
+
+static HWND add_table(Tab tab, int id, const wchar_t *const *names,
+                      const wchar_t *const *column_tips, int columns, unsigned numbers,
+                      DWORD style)
 {
     HWND table = add_control(tab, WC_LISTVIEWW, L"",
                              WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | style, id);
-    ListView_SetExtendedListViewStyle(table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    // Info tips explain the row under the mouse.
+    ListView_SetExtendedListViewStyle(table,
+                                      LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
     SetWindowTheme(table, L"Explorer", NULL);
+    HWND header = ListView_GetHeader(table);
     for (int column = 0; column < columns; ++column) {
         // Counts line up on the right.
-        const bool number = column > 0 && wcscmp(names[column], L"Note") != 0 &&
-                            wcscmp(names[column], L"Method") != 0 &&
-                            wcscmp(names[column], L"Source") != 0 &&
-                            wcscmp(names[column], L"Extra per handshake") != 0;
         LVCOLUMNW item = {.mask = LVCF_TEXT | LVCF_FMT,
-                          .fmt = number ? LVCFMT_RIGHT : LVCFMT_LEFT,
+                          .fmt = numbers & 1u << column ? LVCFMT_RIGHT : LVCFMT_LEFT,
                           .pszText = (wchar_t *)names[column]};
         ListView_InsertColumn(table, column, &item);
+        TTTOOLINFOW tool = {.cbSize = sizeof tool,
+                            .uFlags = TTF_SUBCLASS,
+                            .hwnd = header,
+                            .uId = (UINT_PTR)column,
+                            .lpszText = (wchar_t *)column_tips[column]};
+        SendMessageW(tips, TTM_ADDTOOLW, 0, (LPARAM)&tool);
     }
     return table;
+}
+
+// Moves each column header's tooltip to where the column is now.
+static void place_header_tips(HWND table, int columns)
+{
+    HWND header = ListView_GetHeader(table);
+    for (int column = 0; column < columns; ++column) {
+        TTTOOLINFOW tool = {.cbSize = sizeof tool, .hwnd = header, .uId = (UINT_PTR)column};
+        if (Header_GetItemRect(header, column, &tool.rect)) {
+            SendMessageW(tips, TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
+        }
+    }
 }
 
 static void fit_columns(HWND table, const int *widths, int columns)
@@ -197,6 +274,7 @@ static void fit_columns(HWND table, const int *widths, int columns)
         rest -= scale(widths[column]);
     }
     ListView_SetColumnWidth(table, columns - 1, rest > scale(120) ? rest : scale(120));
+    place_header_tips(table, columns);
 }
 
 static void lay_out(void)
@@ -264,8 +342,8 @@ static void lay_out(void)
     y += scale(30);
     place(autostart_box, left, y, width, scale(24));
     y += scale(30) + gap;
-    place(method_label, left, y + scale(4), scale(70), line);
-    place(method_list, left + scale(76), y, scale(260), scale(220));
+    place(method_label, left, y + scale(4), scale(150), line);
+    place(method_list, left + scale(156), y, scale(360), scale(220));
     y += scale(36) + gap;
     place(settings_note, left, y, width, line * 4);
 
@@ -275,8 +353,8 @@ static void lay_out(void)
     const int row = bottom - button;
     place(site_list, left, y, width, row - gap - y);
     fit_columns(site_list, site_column_widths, SITE_COLUMNS);
-    place(site_method_label, left, row + scale(5), scale(190), line);
-    place(site_method_list, left + scale(196), row + scale(2), scale(180), scale(200));
+    place(site_method_label, left, row + scale(5), scale(220), line);
+    place(site_method_list, left + scale(226), row + scale(2), scale(200), scale(200));
     place(forget_button, right - scale(150), row, scale(150), button);
 
     place(log_view, 0, 0, page_width, page_height);
@@ -315,21 +393,78 @@ static bool create_controls(void)
         }
     }
 
-    state_label = add_label(TAB_STATUS, L"", 0);
-    counts_label = add_label(TAB_STATUS, L"", 0);
-    pause_button = add_button(TAB_STATUS, L"Pause filtering", CMD_PAUSE);
-    dns_heading = add_label(TAB_STATUS, L"DNS", 0);
+    tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                           WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+                           CW_USEDEFAULT, CW_USEDEFAULT, window, NULL, GetModuleHandleW(NULL),
+                           NULL);
+    // Long explanations stay up while they are read.
+    SendMessageW(tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+
+    state_label = add_label(TAB_STATUS, L"", SS_NOTIFY);
+    add_tip(state_label,
+            L"On: nopeDPI hides the names of the sites you open from censors, so blocked "
+            L"sites can open. It works for every browser and app, with no VPN.\n"
+            L"Paused: everything goes through untouched, as if nopeDPI were closed.");
+    counts_label = add_label(TAB_STATUS, L"", SS_NOTIFY);
+    add_tip(counts_label,
+            L"Every secure (HTTPS) connection starts with a message, the TLS handshake, that "
+            L"names the site in plain text. Censors read that name to block sites. nopeDPI "
+            L"changes how that message is sent so they cannot read it.\n"
+            L"Opened: the site answered. Blocked: the network cut the connection or nothing "
+            L"answered for 4 seconds.");
+    pause_button = add_button(TAB_STATUS, L"Pause", CMD_PAUSE);
+    add_tip(pause_button, L"Pausing lets every connection through untouched until you resume. "
+                          L"Blocked sites may stop opening meanwhile.");
+    dns_heading = add_label(TAB_STATUS, L"DNS: how your computer finds sites", SS_NOTIFY);
+    add_tip(dns_heading,
+            L"DNS turns a site's name, such as discord.com, into the address of its server. "
+            L"Many networks give fake addresses for blocked sites, and then the site cannot "
+            L"open even with nopeDPI. Encrypted DNS from Quad9 or Cloudflare cannot be read "
+            L"or faked by the network.");
     for (size_t i = 0; i < DNS_LINES; ++i) {
-        dns_marks[i] = add_label(TAB_STATUS, L"", SS_CENTER | SS_CENTERIMAGE);
-        dns_lines[i] = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS);
+        dns_marks[i] = add_label(TAB_STATUS, L"", SS_CENTER | SS_CENTERIMAGE | SS_NOTIFY);
+        add_tip(dns_marks[i], L"Green check: safe. Quad9 or Cloudflare over DNS over HTTPS, "
+                              L"which the network cannot read or fake.\n"
+                              L"Orange warning: the network can see which sites you look up "
+                              L"and can fake the answers.");
+        dns_lines[i] = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS | SS_NOTIFY);
+        add_tip(dns_lines[i],
+                L"The DNS each connected network adapter uses.\n"
+                L"Encrypted: sent with DNS over HTTPS, so the network cannot read or change "
+                L"it.\n"
+                L"Encrypted when possible: Windows falls back to plain DNS when encryption "
+                L"fails, which the network can fake.\n"
+                L"Not encrypted: the network sees and can fake every answer.");
     }
     quad9_button = add_button(TAB_STATUS, L"Use Quad9", CMD_DNS_QUAD9);
+    add_tip(quad9_button,
+            L"Switch every connected network adapter to Quad9 (9.9.9.9), a free DNS run by a "
+            L"Swiss non-profit, encrypted with DNS over HTTPS. The change is a Windows setting: "
+            L"it stays after nopeDPI exits and after a restart. Use the network's DNS undoes it.");
     cloudflare_button = add_button(TAB_STATUS, L"Use Cloudflare", CMD_DNS_CLOUDFLARE);
+    add_tip(cloudflare_button,
+            L"Switch every connected network adapter to Cloudflare (1.1.1.1), a free DNS, "
+            L"encrypted with DNS over HTTPS. The change is a Windows setting: it stays after "
+            L"nopeDPI exits and after a restart. Use the network's DNS undoes it.");
     restore_button = add_button(TAB_STATUS, L"Use the network's DNS", CMD_DNS_RESTORE);
-    dns_label = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS);
-    check_button = add_button(TAB_STATUS, L"Check sites", CMD_DNS_CHECK);
-    methods_heading = add_label(TAB_STATUS, L"Methods since nopeDPI started", 0);
-    method_table = add_table(TAB_STATUS, ID_METHOD_TABLE, method_column_names, METHOD_COLUMNS,
+    add_tip(restore_button,
+            L"Go back to the DNS your router or internet provider gives you. DNS servers you "
+            L"had typed in yourself are not brought back.");
+    dns_label = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS | SS_NOTIFY);
+    add_tip(dns_label,
+            L"nopeDPI looks up the sites on its lists with your DNS and with encrypted Quad9. "
+            L"When your DNS gives no answer or an address outside the site's own networks, the "
+            L"network is faking it. nopeDPI never changes your DNS by itself.");
+    check_button = add_button(TAB_STATUS, L"Check again", CMD_DNS_CHECK);
+    add_tip(check_button, L"Compare your DNS answers for the listed sites with encrypted Quad9 "
+                          L"again. The Log tab shows each site.");
+    methods_heading = add_label(TAB_STATUS, L"How each method is doing", SS_NOTIFY);
+    add_tip(methods_heading,
+            L"nopeDPI has several ways (methods) to hide a site's name, from lightest to "
+            L"strongest. Each site starts with the lightest and moves to a stronger one only "
+            L"when it keeps getting blocked. These counts start when nopeDPI starts.");
+    method_table = add_table(TAB_STATUS, ID_METHOD_TABLE, method_column_names,
+                             method_column_tips, METHOD_COLUMNS, method_numbers,
                              LVS_NOSORTHEADER);
     for (int method = 0; method < METHOD_COUNT; ++method) {
         LVITEMW item = {.mask = LVIF_TEXT, .iItem = method,
@@ -337,41 +472,65 @@ static bool create_controls(void)
         ListView_InsertItem(method_table, &item);
     }
     closing_note = add_label(TAB_STATUS,
-                             L"Closing this window keeps nopeDPI running in the notification "
-                             L"area.",
+                             L"Closing this window keeps nopeDPI working. Click its icon near "
+                             L"the clock to open it again.",
                              SS_CENTERIMAGE);
     exit_button = add_button(TAB_STATUS, L"Exit nopeDPI", CMD_EXIT);
+    add_tip(exit_button, L"Stop nopeDPI completely. Blocked sites stop opening until you start "
+                         L"it again.");
 
     quic_box = add_check_box(TAB_SETTINGS,
-                             L"Block QUIC, so browsers use HTTPS over TCP, which nopeDPI handles",
+                             L"Make browsers use connections nopeDPI can help (block QUIC)",
                              CMD_BLOCK_QUIC);
-    decoys_box = add_check_box(TAB_SETTINGS, L"Send decoys before voice and video calls",
+    add_tip(quic_box,
+            L"Browsers often connect with QUIC (HTTP/3), a newer kind of connection that nopeDPI "
+            L"cannot disguise. Blocking it makes them switch to regular HTTPS within a moment, "
+            L"which nopeDPI handles. Turn this off only if a site misbehaves.");
+    decoys_box = add_check_box(TAB_SETTINGS,
+                               L"Help voice and video calls connect (Discord and WebRTC calls)",
                                CMD_UDP_DECOYS);
+    add_tip(decoys_box,
+            L"Before a call starts, nopeDPI sends a few empty packets to the call server. Some "
+            L"censors decide whether to block a call from its first packets, and the empty ones "
+            L"throw them off. The server ignores them. Games and VPNs are left alone.");
     autostart_box = add_check_box(TAB_SETTINGS, L"Start with Windows", CMD_AUTOSTART);
-    method_label = add_label(TAB_SETTINGS, L"Method:", 0);
+    add_tip(autostart_box,
+            L"Start nopeDPI in the background when you sign in, without the permission prompt "
+            L"or this window. It uses a Task Scheduler task named nopeDPI.");
+    method_label = add_label(TAB_SETTINGS, L"How to hide site names:", 0);
     method_list = add_control(TAB_SETTINGS, WC_COMBOBOXW, L"",
                               WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_METHOD_LIST);
-    SendMessageW(method_list, CB_ADDSTRING, 0, (LPARAM)L"Learn per site (recommended)");
+    SendMessageW(method_list, CB_ADDSTRING, 0,
+                 (LPARAM)L"Automatic: learn what each site needs (recommended)");
     for (int method = 0; method < METHOD_COUNT; ++method) {
-        SendMessageW(method_list, CB_ADDSTRING, 0, (LPARAM)method_labels[method]);
+        wchar_t item[64];
+        swprintf(item, 64, L"Always %ls", method_labels[method]);
+        SendMessageW(method_list, CB_ADDSTRING, 0, (LPARAM)item);
     }
+    add_tip(method_list,
+            L"Automatic starts every site with Split, the lightest method, and moves a site to "
+            L"a stronger method when it is blocked twice in a row. After the strongest it starts "
+            L"over. Choosing one method uses it for every site and stops learning, which is "
+            L"mostly useful for testing.");
     settings_note = add_label(
         TAB_SETTINGS,
-        L"Changes apply at once. Learning per site starts every site with a split and moves a "
-        L"site that stays blocked to stronger methods. Choose one method to use it for every "
-        L"site.",
-        0);
+        L"Changes apply right away and are remembered. Hover a setting to learn more.", 0);
 
     sites_note = add_label(TAB_SITES, L"", 0);
-    site_list = add_table(TAB_SITES, ID_SITE_LIST, site_column_names, SITE_COLUMNS,
-                          LVS_SINGLESEL);
+    site_list = add_table(TAB_SITES, ID_SITE_LIST, site_column_names, site_column_tips,
+                          SITE_COLUMNS, site_numbers, LVS_SINGLESEL);
     site_method_label = add_label(TAB_SITES, L"Method for the selected site:", 0);
     site_method_list = add_control(TAB_SITES, WC_COMBOBOXW, L"",
                                    WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_SITE_METHOD);
     for (int method = 0; method < METHOD_COUNT; ++method) {
         SendMessageW(site_method_list, CB_ADDSTRING, 0, (LPARAM)method_labels[method]);
     }
-    forget_button = add_button(TAB_SITES, L"Start over", ID_FORGET);
+    add_tip(site_method_list, L"Use this method for the selected site from now on. It is saved "
+                              L"in learned.txt, and nopeDPI still moves the site on if it gets "
+                              L"blocked.");
+    forget_button = add_button(TAB_SITES, L"Reset site", ID_FORGET);
+    add_tip(forget_button, L"Forget what nopeDPI learned for this site and go back to its "
+                           L"built-in method or a split.");
 
     log_view = create_log_view(pages[TAB_LOG]);
     if (!log_view) {
@@ -469,11 +628,9 @@ static void fill_site_row(int row, const SiteRow *entry)
     set_cell(site_list, row, 1, method_labels[info->method]);
     wchar_t text[96];
     if (!entry->listed) {
-        wcscpy(text, L"Not listed");
-    } else if (info->learned && info->preset) {
-        swprintf(text, 96, L"Learned (preset: %ls)", method_labels[info->preset_method]);
+        wcscpy(text, L"Default");
     } else {
-        wcscpy(text, info->learned ? L"Learned" : L"Preset");
+        wcscpy(text, info->learned ? L"Learned" : L"Built-in");
     }
     set_cell(site_list, row, 2, text);
     const SiteStats *stats = &entry->stats;
@@ -489,8 +646,32 @@ static void fill_site_row(int row, const SiteRow *entry)
     set_cell(site_list, row, 4, text);
     format_time(stats->answered, stats->typical_ms, text);
     set_cell(site_list, row, 5, text);
-    set_cell(site_list, row, 6,
-             info->exhausted ? L"Started over after every method failed" : L"");
+    set_cell(site_list, row, 6, info->exhausted ? L"Tried every method" : L"");
+}
+
+// Writes what a Sites row means, for its info tip.
+static void describe_site_row(const SiteRow *entry, wchar_t *text, size_t size)
+{
+    const SiteInfo *info = &entry->site;
+    wchar_t name[254];
+    if (!MultiByteToWideChar(CP_UTF8, 0, info->name, -1, name, 254)) {
+        name[0] = L'\0';
+    }
+    const wchar_t *why = !entry->listed ? L"It is on no list, so it gets a split."
+                         : info->learned
+                             ? L"nopeDPI moved it here after it kept getting blocked, or you "
+                               L"chose this method."
+                             : L"It is on nopeDPI's built-in list of sites known to need this.";
+    wchar_t preset[96] = L"";
+    if (info->learned && info->preset) {
+        swprintf(preset, 96, L" Its built-in method is %ls.", method_labels[info->preset_method]);
+    }
+    swprintf(text, size, L"%ls uses %ls. %ls%ls\n\n%ls: %ls%ls", name,
+             method_labels[info->method], why, preset, method_labels[info->method],
+             method_tips[info->method],
+             info->exhausted ? L"\n\nIt was blocked with every method, so nopeDPI started over "
+                               L"with a split. If it still fails, its DNS may be faked."
+                             : L"");
 }
 
 static void load_site_list(void)
@@ -713,6 +894,18 @@ static LRESULT CALLBACK main_window_proc(HWND hwnd, UINT message, WPARAM wparam,
         const NMHDR *header = (const NMHDR *)lparam;
         if (header->hwndFrom == tabs && header->code == TCN_SELCHANGE) {
             show_tab((Tab)TabCtrl_GetCurSel(tabs));
+        } else if (header->code == LVN_GETINFOTIPW &&
+                   (header->hwndFrom == site_list || header->hwndFrom == method_table)) {
+            NMLVGETINFOTIPW *tip = (NMLVGETINFOTIPW *)lparam;
+            if (header->hwndFrom == method_table && tip->iItem >= 0 &&
+                tip->iItem < METHOD_COUNT) {
+                swprintf(tip->pszText, (size_t)tip->cchTextMax, L"%ls: %ls",
+                         method_labels[tip->iItem], method_tips[tip->iItem]);
+            } else if (header->hwndFrom == site_list && tip->iItem >= 0 &&
+                       (size_t)tip->iItem < shown_site_count) {
+                describe_site_row(&shown_sites[tip->iItem], tip->pszText,
+                                  (size_t)tip->cchTextMax);
+            }
         } else if (header->hwndFrom == site_list && header->code == LVN_ITEMCHANGED) {
             const NMLISTVIEW *change = (const NMLISTVIEW *)lparam;
             if ((change->uChanged & LVIF_STATE) &&
@@ -803,16 +996,16 @@ bool main_window_visible(void)
 static void describe_adapter_dns(const AdapterDns *dns, wchar_t *text, size_t size)
 {
     const wchar_t *encryption = !dns->encrypted ? L"not encrypted"
-                                : dns->fallback ? L"encrypted with DNS over HTTPS when it can"
-                                                : L"encrypted with DNS over HTTPS";
+                                : dns->fallback ? L"encrypted when possible"
+                                                : L"encrypted";
     if (!dns->server[0]) {
         swprintf(text, size, L"%ls: no DNS servers", dns->adapter);
     } else if (dns->provider != PROVIDER_OTHER) {
         swprintf(text, size, L"%ls: %hs%ls, %ls", dns->adapter, provider_name(dns->provider),
-                 dns->automatic ? L" from the network" : L"", encryption);
+                 dns->automatic ? L" (given by the network)" : L"", encryption);
     } else {
         swprintf(text, size, L"%ls: %ls (%hs), %ls", dns->adapter,
-                 dns->automatic ? L"the network's DNS" : L"DNS set by hand", dns->server,
+                 dns->automatic ? L"your network's DNS" : L"DNS you set", dns->server,
                  encryption);
     }
 }
@@ -836,7 +1029,7 @@ static void update_dns(const WindowView *view)
                 wcsncat(line, more, sizeof line / sizeof line[0] - wcslen(line) - 1);
             }
         } else if (i == 0) {
-            wcscpy(line, L"No connected network adapter.");
+            wcscpy(line, L"No network connection found.");
         }
         if (safe != dns_safe[i]) {
             dns_safe[i] = safe;
@@ -849,8 +1042,10 @@ static void update_dns(const WindowView *view)
     // A provider's button is off while every adapter already uses it encrypted.
     bool everywhere[PROVIDER_COUNT] = {true, true};
     bool all_automatic = true;
+    bool all_safe = view->adapter_count > 0;
     for (size_t i = 0; i < view->adapter_count; ++i) {
         const AdapterDns *dns = &view->adapters[i];
+        all_safe &= dns->provider != PROVIDER_OTHER && dns->encrypted && !dns->fallback;
         for (int provider = 0; provider < PROVIDER_COUNT; ++provider) {
             everywhere[provider] &= dns->provider == (DnsProvider)provider && dns->encrypted &&
                                     !dns->automatic;
@@ -869,18 +1064,19 @@ static void update_dns(const WindowView *view)
     EnableWindow(check_button, !view->dns_busy);
 
     set_text(dns_label,
-             view->dns_busy             ? L"Checking or changing DNS. The Log tab shows how."
-             : view->dns == DNS_FAKED   ? L"Blocked sites get faked answers. Switch to Quad9 "
-                                          L"or Cloudflare."
-             : view->dns == DNS_MATCHES ? L"Blocked sites get the same answers as encrypted "
-                                          L"DNS."
-                                        : L"Blocked sites have not been checked yet.");
+             view->dns_busy ? L"Working on DNS. The Log tab shows the details."
+             : view->dns == DNS_FAKED && all_safe
+                 ? L"Some blocked sites still get odd DNS answers. The Log tab lists them."
+             : view->dns == DNS_FAKED
+                 ? L"Your network fakes DNS for blocked sites. Use Quad9 or Cloudflare."
+             : view->dns == DNS_MATCHES ? L"DNS answers for blocked sites look genuine."
+                                        : L"DNS for blocked sites not checked yet.");
 }
 
 void update_main_window(const WindowView *view)
 {
-    static const wchar_t *const state_names[STATE_COUNT] = {L"Filtering", L"Paused",
-                                                            L"Stopped by an error"};
+    static const wchar_t *const state_names[STATE_COUNT] = {
+        L"On", L"Paused", L"Stopped by an error (see the Log tab)"};
     if (view->state != shown_state) {
         shown_state = view->state;
         InvalidateRect(state_label, NULL, TRUE);
@@ -888,15 +1084,18 @@ void update_main_window(const WindowView *view)
     set_text(state_label, state_names[view->state]);
     wchar_t text[256];
     swprintf(text, sizeof text / sizeof text[0],
-             L"%llu handshakes split, %llu answered by the server, %llu blocked", view->split,
-             view->answered, view->blocked);
+             L"%llu connections helped: %llu opened, %llu blocked", view->split, view->answered,
+             view->blocked);
     set_text(counts_label, text);
-    set_text(pause_button, view->capturing                 ? L"Pause filtering"
-                           : view->state == STATE_FAILED ? L"Start filtering"
-                                                         : L"Resume filtering");
+    set_text(pause_button, view->capturing                 ? L"Pause"
+                           : view->state == STATE_FAILED ? L"Try again"
+                                                         : L"Resume");
 
     update_dns(view);
     update_method_table();
+    // Columns can be resized by hand, so their tooltips follow.
+    place_header_tips(method_table, METHOD_COLUMNS);
+    place_header_tips(site_list, SITE_COLUMNS);
 
     set_check(quic_box, view->options.block_quic);
     set_check(decoys_box, view->options.udp_decoys);
@@ -909,13 +1108,13 @@ void update_main_window(const WindowView *view)
 
     if (view->options.fixed) {
         swprintf(text, sizeof text / sizeof text[0],
-                 L"Every site uses the %ls method now. Choose Learn per site on the Settings "
-                 L"tab to use these methods.",
+                 L"Every site uses %ls now, so the methods below are not used. Choose "
+                 L"Automatic on the Settings tab to use them.",
                  method_labels[view->options.method]);
     } else {
-        wcscpy(text, L"Sites that need more than a split, and the sites seen since nopeDPI "
-                     L"started. nopeDPI lists a site when it stays blocked and saves it to "
-                     L"learned.txt. A site not listed gets a split.");
+        wcscpy(text, L"Each site you visited since nopeDPI started, and each site that needs "
+                     L"a stronger method. Hover a row or a column title to learn more; select "
+                     L"a site to change its method.");
     }
     set_text(sites_note, text);
     const bool changed =

@@ -162,13 +162,13 @@ static void save_settings(void)
 
 static void describe_status(wchar_t *text, size_t size)
 {
-    static const wchar_t *const names[STATE_COUNT] = {L"filtering", L"paused",
+    static const wchar_t *const names[STATE_COUNT] = {L"on", L"paused",
                                                       L"stopped by an error"};
     unsigned long long answered;
     unsigned long long blocked;
     count_replies(&answered, &blocked);
-    swprintf(text, size, L"nopeDPI: %ls\n%llu handshakes split, %llu blocked", names[state],
-             split_handshakes(), blocked);
+    swprintf(text, size, L"nopeDPI is %ls\n%llu connections helped, %llu blocked",
+             names[state], split_handshakes(), blocked);
 }
 
 // Redraws the icon when the state or the blocked handshake count changed.
@@ -425,37 +425,39 @@ static HMENU build_menu(void)
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     add_item(menu, CMD_OPEN, L"Open nopeDPI", false);
     add_item(menu, CMD_SHOW_LOG, L"Show log", false);
-    add_item(menu, CMD_PAUSE, worker ? L"Pause filtering" : L"Resume filtering", false);
+    add_item(menu, CMD_PAUSE, worker ? L"Pause" : L"Resume", false);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
-    add_item(menu, CMD_BLOCK_QUIC, L"Block QUIC", options.block_quic);
-    add_item(menu, CMD_UDP_DECOYS, L"Send decoys before calls", options.udp_decoys);
-    add_item(methods, CMD_LEARN_METHODS, L"Learn per site (recommended)", false);
+    add_item(menu, CMD_BLOCK_QUIC, L"Make browsers use connections nopeDPI can help",
+             options.block_quic);
+    add_item(menu, CMD_UDP_DECOYS, L"Help calls connect", options.udp_decoys);
+    add_item(methods, CMD_LEARN_METHODS, L"Automatic (recommended)", false);
     AppendMenuW(methods, MF_SEPARATOR, 0, NULL);
     for (int method = 0; method < METHOD_COUNT; ++method) {
-        add_item(methods, CMD_FIRST_METHOD + method, method_labels[method], false);
+        wchar_t item[64];
+        swprintf(item, 64, L"Always %ls", method_labels[method]);
+        add_item(methods, CMD_FIRST_METHOD + method, item, false);
     }
     const UINT chosen = options.fixed ? CMD_FIRST_METHOD + options.method : CMD_LEARN_METHODS;
     CheckMenuRadioItem(methods, CMD_LEARN_METHODS, CMD_FIRST_METHOD + METHOD_COUNT - 1, chosen,
                        MF_BYCOMMAND);
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)methods, L"Method");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)methods, L"How to hide site names");
 
     const UINT dns_flags = InterlockedCompareExchange(&dns_busy, 0, 0) ? MF_GRAYED : 0;
-    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_QUAD9, L"Use Quad9 DNS over HTTPS");
-    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CLOUDFLARE,
-                L"Use Cloudflare DNS over HTTPS");
+    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_QUAD9, L"Use Quad9 (encrypted)");
+    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CLOUDFLARE, L"Use Cloudflare (encrypted)");
     AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_RESTORE, L"Use the network's DNS");
     AppendMenuW(dns, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CHECK, L"Check DNS for blocked sites");
+    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CHECK, L"Check for faked DNS again");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)dns,
                 InterlockedCompareExchange(&dns_finding, 0, 0) == DNS_FAKED
-                    ? L"DNS (faked answers found)"
+                    ? L"DNS (your network fakes answers)"
                     : L"DNS");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
     add_item(menu, CMD_AUTOSTART, L"Start with Windows", autostart);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    add_item(menu, CMD_EXIT, L"Exit", false);
+    add_item(menu, CMD_EXIT, L"Exit nopeDPI", false);
     SetMenuDefaultItem(menu, CMD_OPEN, FALSE);
     return menu;
 }
