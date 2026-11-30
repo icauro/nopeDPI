@@ -66,11 +66,15 @@ questions. Closing the window keeps nopeDPI running; click the icon to
 open it again. The window has four tabs:
 
 - **Status**: whether nopeDPI is filtering, how many handshakes were split,
-  answered and blocked, and a button to pause or resume. Below that, what
-  the DNS check found, with buttons to switch to Quad9 DNS over HTTPS, go
-  back to the network's DNS, or check again. The program checks DNS at
-  startup and after each switch without changing it on its own. **Exit
-  nopeDPI** stops filtering and closes the program.
+  answered and blocked, and a button to pause or resume. Below that, the
+  DNS each connected network adapter uses (Quad9, Cloudflare, the network's
+  or other servers) and whether it is encrypted with DNS over HTTPS, with
+  buttons to switch to Quad9 or Cloudflare DNS over HTTPS or back to the
+  network's DNS. The button for the DNS already in use is off. A last line
+  says whether blocked sites get faked DNS answers, with **Check sites** to
+  check again. The program checks at startup and after each switch without
+  changing DNS on its own. **Exit nopeDPI** stops filtering and closes the
+  program.
 - **Sites**: every site from `presets.txt` and `learned.txt`, with its
   method, where the method came from, and whether it stayed blocked with
   every method. Select a site to give it another method, which is saved to
@@ -166,7 +170,11 @@ network Quad9 names, the answer is probably faked. nopeDPI then asks before
 switching your connected network adapters to Quad9 DNS (9.9.9.9) with DNS
 over HTTPS. A site that stays blocked with every method gets the same check
 while nopeDPI runs. Run `nopeDPI --fix-dns` to switch without being asked,
-and `nopeDPI --restore-dns` to go back to your network's DNS.
+`nopeDPI --fix-dns=cloudflare` to switch to Cloudflare DNS (1.1.1.1) with
+DNS over HTTPS instead, and `nopeDPI --restore-dns` to go back to your
+network's DNS. A switch changes the adapters' Windows settings, so it stays
+after nopeDPI exits and after a restart. Going back sets the adapters to the
+DNS servers the network assigns, not to servers you had set by hand.
 Encrypted ClientHello (ECH) hides the real hostname
 already, so nopeDPI handles its public outer name like any other.
 

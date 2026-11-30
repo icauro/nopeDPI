@@ -34,12 +34,17 @@ static HWND commands; // Receives the commands that the controls send.
 static HWND tabs;
 static HWND pages[TAB_COUNT]; // One window per tab holds its controls.
 static HWND state_label, counts_label, pause_button;
-static HWND dns_heading, dns_label, quad9_button, restore_button, check_button;
+static HWND dns_heading, dns_label, check_button;
+// One line per adapter, with a mark that shows whether its DNS is safe.
+enum { DNS_LINES = 2 };
+static HWND dns_marks[DNS_LINES], dns_lines[DNS_LINES];
+static bool dns_safe[DNS_LINES];
+static HWND quad9_button, cloudflare_button, restore_button;
 static HWND closing_note, exit_button;
 static HWND quic_box, decoys_box, autostart_box, method_label, method_list, settings_note;
 static HWND sites_note, site_list, site_method_label, site_method_list, forget_button;
 static HWND log_view;
-static HFONT text_font, heading_font, state_font;
+static HFONT text_font, heading_font, state_font, mark_font;
 static UINT dpi = 96;
 static Tab shown_tab = TAB_STATUS;
 static State shown_state = STATE_PAUSED;
@@ -97,16 +102,24 @@ static void make_fonts(void)
     LOGFONTW large = heading;
     large.lfHeight = text.lfHeight * 5 / 3;
 
-    HFONT old[] = {text_font, heading_font, state_font};
+    // Windows 11's icon font draws the marks smoothly at any size.
+    LOGFONTW mark = {.lfHeight = text.lfHeight * 4 / 3, .lfCharSet = DEFAULT_CHARSET,
+                     .lfQuality = CLEARTYPE_QUALITY, .lfFaceName = L"Segoe Fluent Icons"};
+
+    HFONT old[] = {text_font, heading_font, state_font, mark_font};
     text_font = CreateFontIndirectW(&text);
     heading_font = CreateFontIndirectW(&heading);
     state_font = CreateFontIndirectW(&large);
+    mark_font = CreateFontIndirectW(&mark);
     SendMessageW(tabs, WM_SETFONT, (WPARAM)text_font, FALSE);
     SendMessageW(tabs, TCM_SETPADDING, 0, MAKELPARAM(scale(14), scale(5)));
     for (size_t i = 0; i < control_count; ++i) {
         SendMessageW(controls[i], WM_SETFONT, (WPARAM)text_font, FALSE);
     }
     SendMessageW(state_label, WM_SETFONT, (WPARAM)state_font, FALSE);
+    for (size_t i = 0; i < DNS_LINES; ++i) {
+        SendMessageW(dns_marks[i], WM_SETFONT, (WPARAM)mark_font, FALSE);
+    }
     SendMessageW(dns_heading, WM_SETFONT, (WPARAM)heading_font, FALSE);
     set_log_dpi(dpi);
     for (size_t i = 0; i < sizeof old / sizeof old[0]; ++i) {
@@ -155,14 +168,21 @@ static void lay_out(void)
     y += button + scale(26);
     place(dns_heading, left, y, width, line);
     y += line + scale(4);
-    place(dns_label, left, y, width, line * 2);
-    y += line * 2 + gap;
+    for (size_t i = 0; i < DNS_LINES; ++i) {
+        place(dns_marks[i], left, y, scale(22), scale(24));
+        place(dns_lines[i], left + scale(28), y + scale(2), width - scale(28), line);
+        y += scale(26);
+    }
+    y += gap;
     int x = left;
-    place(quad9_button, x, y, scale(170), button);
+    place(quad9_button, x, y, scale(150), button);
+    x += scale(150) + gap;
+    place(cloudflare_button, x, y, scale(170), button);
     x += scale(170) + gap;
-    place(restore_button, x, y, scale(170), button);
-    x += scale(170) + gap;
-    place(check_button, x, y, scale(120), button);
+    place(restore_button, x, y, scale(180), button);
+    y += button + scale(12);
+    place(dns_label, left, y + scale(5), width - scale(120) - gap, line);
+    place(check_button, right - scale(120), y, scale(120), button);
     place(exit_button, right - scale(120), bottom - button, scale(120), button);
     place(closing_note, left, bottom - button, width - scale(130), button);
 
@@ -237,10 +257,15 @@ static bool create_controls(void)
     counts_label = add_label(TAB_STATUS, L"", 0);
     pause_button = add_button(TAB_STATUS, L"Pause filtering", CMD_PAUSE);
     dns_heading = add_label(TAB_STATUS, L"DNS", 0);
-    dns_label = add_label(TAB_STATUS, L"", 0);
-    quad9_button = add_button(TAB_STATUS, L"Use Quad9 DNS over HTTPS", CMD_DNS_QUAD9);
+    for (size_t i = 0; i < DNS_LINES; ++i) {
+        dns_marks[i] = add_label(TAB_STATUS, L"", SS_CENTER | SS_CENTERIMAGE);
+        dns_lines[i] = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS);
+    }
+    quad9_button = add_button(TAB_STATUS, L"Use Quad9", CMD_DNS_QUAD9);
+    cloudflare_button = add_button(TAB_STATUS, L"Use Cloudflare", CMD_DNS_CLOUDFLARE);
     restore_button = add_button(TAB_STATUS, L"Use the network's DNS", CMD_DNS_RESTORE);
-    check_button = add_button(TAB_STATUS, L"Check DNS", CMD_DNS_CHECK);
+    dns_label = add_label(TAB_STATUS, L"", SS_ENDELLIPSIS);
+    check_button = add_button(TAB_STATUS, L"Check sites", CMD_DNS_CHECK);
     closing_note = add_label(TAB_STATUS,
                              L"Closing this window keeps nopeDPI running in the notification "
                              L"area.",
@@ -454,7 +479,7 @@ static LRESULT CALLBACK main_window_proc(HWND hwnd, UINT message, WPARAM wparam,
     case WM_GETMINMAXINFO: {
         MINMAXINFO *limits = (MINMAXINFO *)lparam;
         limits->ptMinTrackSize.x = scale(600);
-        limits->ptMinTrackSize.y = scale(420);
+        limits->ptMinTrackSize.y = scale(470);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -471,8 +496,14 @@ static LRESULT CALLBACK main_window_proc(HWND hwnd, UINT message, WPARAM wparam,
         // Labels, check boxes and the read-only log share the page color.
         HDC dc = (HDC)wparam;
         SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        SetTextColor(dc, (HWND)lparam == state_label ? state_colors[shown_state]
-                                                     : GetSysColor(COLOR_WINDOWTEXT));
+        COLORREF color = (HWND)lparam == state_label ? state_colors[shown_state]
+                                                     : GetSysColor(COLOR_WINDOWTEXT);
+        for (size_t i = 0; i < DNS_LINES; ++i) {
+            if ((HWND)lparam == dns_marks[i]) {
+                color = dns_safe[i] ? state_colors[STATE_RUNNING] : RGB(196, 120, 0);
+            }
+        }
+        SetTextColor(dc, color);
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     }
     case WM_NOTIFY: {
@@ -529,7 +560,7 @@ bool create_main_window(HINSTANCE instance, HICON icon, HWND command_window)
     const int system_dpi = (int)GetDpiForSystem();
     return CreateWindowExW(0, window_class, L"nopeDPI", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(720, system_dpi, 96),
-                           MulDiv(500, system_dpi, 96), NULL, NULL, instance, NULL) != NULL;
+                           MulDiv(540, system_dpi, 96), NULL, NULL, instance, NULL) != NULL;
 }
 
 void show_main_window(Tab tab)
@@ -559,6 +590,90 @@ static void set_check(HWND box, bool checked)
     SendMessageW(box, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
+bool main_window_visible(void)
+{
+    return window && IsWindowVisible(window) && !IsIconic(window);
+}
+
+// Describes what one adapter resolves names with, such as
+// "Wi-Fi: Quad9, encrypted with DNS over HTTPS".
+static void describe_adapter_dns(const AdapterDns *dns, wchar_t *text, size_t size)
+{
+    const wchar_t *encryption = !dns->encrypted ? L"not encrypted"
+                                : dns->fallback ? L"encrypted with DNS over HTTPS when it can"
+                                                : L"encrypted with DNS over HTTPS";
+    if (!dns->server[0]) {
+        swprintf(text, size, L"%ls: no DNS servers", dns->adapter);
+    } else if (dns->provider != PROVIDER_OTHER) {
+        swprintf(text, size, L"%ls: %hs%ls, %ls", dns->adapter, provider_name(dns->provider),
+                 dns->automatic ? L" from the network" : L"", encryption);
+    } else {
+        swprintf(text, size, L"%ls: %ls (%hs), %ls", dns->adapter,
+                 dns->automatic ? L"the network's DNS" : L"DNS set by hand", dns->server,
+                 encryption);
+    }
+}
+
+static void update_dns(const WindowView *view)
+{
+    // Quad9 and Cloudflare over HTTPS are safe: the network can neither read
+    // nor fake their answers. Anything else gets a warning mark.
+    for (size_t i = 0; i < DNS_LINES; ++i) {
+        wchar_t line[256] = L"";
+        const wchar_t *mark = L"";
+        bool safe = false;
+        if (i < view->adapter_count) {
+            const AdapterDns *dns = &view->adapters[i];
+            safe = dns->provider != PROVIDER_OTHER && dns->encrypted && !dns->fallback;
+            mark = safe ? L"\xEC61" : L"\xE7BA"; // Filled check mark, or warning.
+            describe_adapter_dns(dns, line, sizeof line / sizeof line[0]);
+            if (i == DNS_LINES - 1 && view->adapter_count > DNS_LINES) {
+                wchar_t more[64];
+                swprintf(more, 64, L" (and %zu more)", view->adapter_count - DNS_LINES);
+                wcsncat(line, more, sizeof line / sizeof line[0] - wcslen(line) - 1);
+            }
+        } else if (i == 0) {
+            wcscpy(line, L"No connected network adapter.");
+        }
+        if (safe != dns_safe[i]) {
+            dns_safe[i] = safe;
+            InvalidateRect(dns_marks[i], NULL, TRUE);
+        }
+        set_text(dns_marks[i], mark);
+        set_text(dns_lines[i], line);
+    }
+
+    // A provider's button is off while every adapter already uses it encrypted.
+    bool everywhere[PROVIDER_COUNT] = {true, true};
+    bool all_automatic = true;
+    for (size_t i = 0; i < view->adapter_count; ++i) {
+        const AdapterDns *dns = &view->adapters[i];
+        for (int provider = 0; provider < PROVIDER_COUNT; ++provider) {
+            everywhere[provider] &= dns->provider == (DnsProvider)provider && dns->encrypted &&
+                                    !dns->automatic;
+        }
+        all_automatic &= dns->automatic;
+    }
+    const bool none = view->adapter_count == 0;
+    set_text(quad9_button, everywhere[PROVIDER_QUAD9] && !none ? L"Quad9 in use" : L"Use Quad9");
+    set_text(cloudflare_button, everywhere[PROVIDER_CLOUDFLARE] && !none ? L"Cloudflare in use"
+                                                                         : L"Use Cloudflare");
+    set_text(restore_button, all_automatic && !none ? L"Network's DNS in use"
+                                                    : L"Use the network's DNS");
+    EnableWindow(quad9_button, !view->dns_busy && !none && !everywhere[PROVIDER_QUAD9]);
+    EnableWindow(cloudflare_button, !view->dns_busy && !none && !everywhere[PROVIDER_CLOUDFLARE]);
+    EnableWindow(restore_button, !view->dns_busy && !none && !all_automatic);
+    EnableWindow(check_button, !view->dns_busy);
+
+    set_text(dns_label,
+             view->dns_busy             ? L"Checking or changing DNS. The Log tab shows how."
+             : view->dns == DNS_FAKED   ? L"Blocked sites get faked answers. Switch to Quad9 "
+                                          L"or Cloudflare."
+             : view->dns == DNS_MATCHES ? L"Blocked sites get the same answers as encrypted "
+                                          L"DNS."
+                                        : L"Blocked sites have not been checked yet.");
+}
+
 void update_main_window(const WindowView *view)
 {
     static const wchar_t *const state_names[STATE_COUNT] = {L"Filtering", L"Paused",
@@ -577,17 +692,7 @@ void update_main_window(const WindowView *view)
                            : view->state == STATE_FAILED ? L"Start filtering"
                                                          : L"Resume filtering");
 
-    set_text(dns_label,
-             view->dns_busy               ? L"Checking or changing DNS. The Log tab shows the "
-                                            L"details."
-             : view->dns == DNS_FAKED     ? L"Your DNS gives faked answers for blocked sites. "
-                                            L"Use Quad9 DNS over HTTPS to get past them."
-             : view->dns == DNS_MATCHES   ? L"Your DNS answers match encrypted DNS for the "
-                                            L"known sites."
-                                          : L"DNS has not been checked yet.");
-    EnableWindow(quad9_button, !view->dns_busy);
-    EnableWindow(restore_button, !view->dns_busy);
-    EnableWindow(check_button, !view->dns_busy);
+    update_dns(view);
 
     set_check(quic_box, view->options.block_quic);
     set_check(decoys_box, view->options.udp_decoys);

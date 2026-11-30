@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 #include <windns.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,15 +20,29 @@ typedef struct {
     PWSTR servers; // Comma-separated, as SetInterfaceDnsSettings expects.
 } DnsFamily;
 
-static const DnsFamily quad9[] = {
-    {false, L"9.9.9.9,149.112.112.112"},
-    {true, L"2620:fe::fe,2620:fe::9"},
+typedef struct {
+    const char *name;
+    DnsFamily families[2]; // IPv4, then IPv6.
+    const char *addresses[4];
+} Provider;
+
+// Windows knows the DNS over HTTPS address of each of these servers.
+static const Provider providers[PROVIDER_COUNT] = {
+    [PROVIDER_QUAD9] = {"Quad9",
+                        {{false, L"9.9.9.9,149.112.112.112"}, {true, L"2620:fe::fe,2620:fe::9"}},
+                        {"9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"}},
+    [PROVIDER_CLOUDFLARE] = {"Cloudflare",
+                             {{false, L"1.1.1.1,1.0.0.1"},
+                              {true, L"2606:4700:4700::1111,2606:4700:4700::1001"}},
+                             {"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111",
+                              "2606:4700:4700::1001"}},
 };
 
 enum { MAX_ADDRESSES = 16, MAX_CHECKS = 16 };
 
 #define FIX_DNS_HINT                                                                       \
-    "Switch to Quad9 DNS over HTTPS with nopeDPI --fix-dns or the tray menu's DNS item."
+    "Switch to Quad9 or Cloudflare DNS over HTTPS with nopeDPI --fix-dns or the tray "     \
+    "program's DNS buttons."
 
 typedef struct {
     char hostname[254];
@@ -150,11 +165,11 @@ static size_t find_fake_answers(DnsCheck *checks, size_t capacity)
     return fake;
 }
 
-typedef bool (*AdapterAction)(const IP_ADAPTER_ADDRESSES *adapter, GUID guid);
+typedef bool (*AdapterAction)(const IP_ADAPTER_ADDRESSES *adapter, GUID guid, void *context);
 
 // Calls the action for every adapter that is up and has a default gateway,
 // which are the ones that carry internet traffic.
-static bool for_each_connected_adapter(AdapterAction action)
+static bool for_each_connected_adapter(AdapterAction action, void *context, bool report)
 {
     ULONG size = 16 * 1024;
     IP_ADAPTER_ADDRESSES *adapters = NULL;
@@ -167,7 +182,7 @@ static bool for_each_connected_adapter(AdapterAction action)
         }
         error = GetAdaptersAddresses(AF_UNSPEC,
                                      GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
-                                         GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                         GAA_FLAG_SKIP_MULTICAST,
                                      NULL, adapters, &size);
     } while (error == ERROR_BUFFER_OVERFLOW);
 
@@ -182,10 +197,10 @@ static bool for_each_connected_adapter(AdapterAction action)
             continue;
         }
         found = true;
-        ok = action(adapter, guid) && ok;
+        ok = action(adapter, guid, context) && ok;
     }
     free(adapters);
-    if (!found) {
+    if (!found && report) {
         log_message(LOG_ERROR, "No connected network adapter found.");
     }
     return ok && found;
@@ -245,18 +260,22 @@ static void report_adapter(const IP_ADAPTER_ADDRESSES *adapter, const char *resu
     log_message(LOG_INFO, "  %s: %s", name, result);
 }
 
-static bool use_quad9(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
+static bool use_provider(const IP_ADAPTER_ADDRESSES *adapter, GUID guid, void *context)
 {
+    const Provider *provider = context;
     bool ok = true;
-    for (size_t i = 0; i < sizeof quad9 / sizeof quad9[0]; ++i) {
-        ok = set_servers(guid, &quad9[i], true) && ok;
+    for (size_t i = 0; i < 2; ++i) {
+        ok = set_servers(guid, &provider->families[i], true) && ok;
     }
-    report_adapter(adapter, ok ? "now uses Quad9 DNS" : "could not be changed");
+    char result[64];
+    snprintf(result, sizeof result, "now uses %s DNS", provider->name);
+    report_adapter(adapter, ok ? result : "could not be changed");
     return ok;
 }
 
-static bool use_network_dns(const IP_ADAPTER_ADDRESSES *adapter, GUID guid)
+static bool use_network_dns(const IP_ADAPTER_ADDRESSES *adapter, GUID guid, void *context)
 {
+    (void)context;
     bool ok = true;
     for (size_t i = 0; i < 2; ++i) {
         const DnsFamily automatic = {i == 1, L""};
@@ -286,7 +305,7 @@ bool offer_dns_fix(AskUser ask)
         log_message(LOG_INFO, "DNS left unchanged. " FIX_DNS_HINT);
         return true;
     }
-    if (fix_dns()) {
+    if (use_dns(PROVIDER_QUAD9)) {
         run_check(&checks[0]);
         if (looks_fake(&checks[0])) {
             log_message(LOG_NOTICE,
@@ -299,18 +318,139 @@ bool offer_dns_fix(AskUser ask)
     return true;
 }
 
-bool fix_dns(void)
+const char *provider_name(DnsProvider provider)
 {
-    const bool ok = for_each_connected_adapter(use_quad9);
+    return provider < PROVIDER_COUNT ? providers[provider].name : "other";
+}
+
+bool use_dns(DnsProvider provider)
+{
+    const bool ok = for_each_connected_adapter(use_provider, (void *)&providers[provider], true);
     flush_dns_cache();
     return ok;
 }
 
 bool restore_dns(void)
 {
-    const bool ok = for_each_connected_adapter(use_network_dns);
+    const bool ok = for_each_connected_adapter(use_network_dns, NULL, true);
     flush_dns_cache();
     return ok;
+}
+
+static DnsProvider find_provider(const char *address)
+{
+    for (int provider = 0; provider < PROVIDER_COUNT; ++provider) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (strcmp(address, providers[provider].addresses[i]) == 0) {
+                return (DnsProvider)provider;
+            }
+        }
+    }
+    return PROVIDER_OTHER;
+}
+
+typedef struct {
+    AdapterDns *adapters;
+    size_t capacity;
+    size_t count;
+} AdapterList;
+
+// Reads whether the adapter sets its own servers for one address family and
+// whether each of them uses DNS over HTTPS. Returns false when it sets none.
+static bool read_family(GUID guid, bool ipv6, AdapterDns *dns)
+{
+    DNS_INTERFACE_SETTINGS3 settings = {
+        .Version = DNS_INTERFACE_SETTINGS_VERSION3,
+        .Flags = ipv6 ? DNS_SETTING_IPV6 : 0,
+    };
+    if (GetInterfaceDnsSettings(guid, (DNS_INTERFACE_SETTINGS *)&settings) != NO_ERROR) {
+        return false;
+    }
+    const bool own = settings.NameServer && settings.NameServer[0];
+    if (own) {
+        // Count the servers, then check that each has DNS over HTTPS on.
+        ULONG servers = 1;
+        for (const wchar_t *c = settings.NameServer; *c; ++c) {
+            servers += *c == L',' || *c == L' ';
+        }
+        ULONG encrypted = 0;
+        for (ULONG i = 0; i < settings.cServerProperties; ++i) {
+            const DNS_SERVER_PROPERTY *property = &settings.ServerProperties[i];
+            const DNS_DOH_SERVER_SETTINGS *doh = property->Property.DohSettings;
+            if (property->Type == DnsServerDohProperty && doh &&
+                (doh->Flags &
+                 (DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO | DNS_DOH_SERVER_SETTINGS_ENABLE))) {
+                ++encrypted;
+                dns->fallback |= (doh->Flags & DNS_DOH_SERVER_SETTINGS_FALLBACK_TO_UDP) != 0;
+            }
+        }
+        dns->encrypted = dns->encrypted && encrypted >= servers;
+    }
+    FreeInterfaceDnsSettings((DNS_INTERFACE_SETTINGS *)&settings);
+    return own;
+}
+
+static bool describe_adapter(const IP_ADAPTER_ADDRESSES *adapter, GUID guid, void *context)
+{
+    AdapterList *list = context;
+    if (list->count == list->capacity) {
+        return true;
+    }
+    AdapterDns *dns = &list->adapters[list->count++];
+    *dns = (AdapterDns){.provider = PROVIDER_OTHER, .encrypted = true};
+    wcsncpy(dns->adapter, adapter->FriendlyName,
+            sizeof dns->adapter / sizeof dns->adapter[0] - 1);
+
+    // The servers Windows uses, whether set here or by the network.
+    bool any = false;
+    bool same = true;
+    for (const IP_ADAPTER_DNS_SERVER_ADDRESS *server = adapter->FirstDnsServerAddress; server;
+         server = server->Next) {
+        const SOCKADDR *address = server->Address.lpSockaddr;
+        uint32_t words[4] = {0};
+        char text[46];
+        if (address->sa_family == AF_INET) {
+            words[0] = ((const SOCKADDR_IN *)address)->sin_addr.s_addr;
+            format_address(false, words, text);
+        } else if (address->sa_family == AF_INET6) {
+            const unsigned char *bytes = ((const SOCKADDR_IN6 *)address)->sin6_addr.s6_addr;
+            // Windows lists unset IPv6 servers as fec0:0:0:ffff::1 to ::3.
+            static const unsigned char unset[8] = {0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff};
+            if (memcmp(bytes, unset, sizeof unset) == 0) {
+                continue;
+            }
+            memcpy(words, bytes, 16);
+            format_address(true, words, text);
+        } else {
+            continue;
+        }
+        const DnsProvider provider = find_provider(text);
+        if (!any) {
+            strcpy(dns->server, text);
+            dns->provider = provider;
+            any = true;
+        } else if (provider != dns->provider) {
+            same = false;
+        }
+    }
+    if (!same) {
+        dns->provider = PROVIDER_OTHER;
+    }
+
+    const bool own_ipv4 = read_family(guid, false, dns);
+    const bool own_ipv6 = read_family(guid, true, dns);
+    dns->automatic = !own_ipv4 && !own_ipv6;
+    if (dns->automatic || !any) {
+        dns->encrypted = false;
+    }
+    return true;
+}
+
+size_t read_adapter_dns(AdapterDns *adapters, size_t capacity)
+{
+    AdapterList list = {adapters, capacity, 0};
+    for_each_connected_adapter(describe_adapter, &list, false);
+    return list.count;
 }
 
 static DWORD WINAPI report_site_dns(void *context)

@@ -30,7 +30,15 @@ enum {
     EXIT_WAIT_MS = 5000
 };
 
-typedef enum { DNS_STARTUP_CHECK, DNS_CHECK, DNS_USE_QUAD9, DNS_RESTORE } DnsJob;
+typedef enum {
+    DNS_STARTUP_CHECK,
+    DNS_CHECK,
+    DNS_USE_QUAD9,
+    DNS_USE_CLOUDFLARE,
+    DNS_RESTORE
+} DnsJob;
+
+enum { ADAPTER_READ_INTERVAL_MS = 2000 };
 
 static const wchar_t window_class[] = L"nopeDPI.Tray";
 static const wchar_t settings_key[] = L"Software\\nopeDPI";
@@ -49,6 +57,10 @@ static bool restart;  // Start again with new options when the capture ends.
 static bool autostart;
 static volatile LONG dns_busy;
 static volatile LONG dns_finding = DNS_NOT_CHECKED;
+// What the connected adapters resolve names with, read while the window shows.
+static AdapterDns adapters[MAX_SHOWN_ADAPTERS];
+static size_t adapter_count;
+static ULONGLONG adapters_read; // GetTickCount64 time, or 0 to read again.
 
 // Draws a rounded square in the given color with short white text, smaller
 // for longer text.
@@ -211,6 +223,14 @@ static void add_tray_icon(void)
 
 static void refresh_window(void)
 {
+    if (!main_window_visible()) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (!adapters_read || now - adapters_read >= ADAPTER_READ_INTERVAL_MS) {
+        adapter_count = read_adapter_dns(adapters, MAX_SHOWN_ADAPTERS);
+        adapters_read = now;
+    }
     WindowView view = {
         .state = state,
         .capturing = worker != NULL,
@@ -220,8 +240,18 @@ static void refresh_window(void)
         .dns_busy = InterlockedCompareExchange(&dns_busy, 0, 0) != 0,
         .dns = (DnsFinding)InterlockedCompareExchange(&dns_finding, 0, 0),
     };
+    memcpy(view.adapters, adapters, adapter_count * sizeof adapters[0]);
+    view.adapter_count = adapter_count;
     count_replies(&view.answered, &view.blocked);
     update_main_window(&view);
+}
+
+// Shows the window with the adapters' DNS read afresh.
+static void open_window(Tab tab)
+{
+    show_main_window(tab);
+    adapters_read = 0;
+    refresh_window();
 }
 
 // Brings the icon, its tooltip and the window up to date.
@@ -317,7 +347,8 @@ static void check_dns(void)
 
 static DWORD WINAPI run_dns_job(void *context)
 {
-    switch ((DnsJob)(INT_PTR)context) {
+    const DnsJob job = (DnsJob)(INT_PTR)context;
+    switch (job) {
     case DNS_STARTUP_CHECK:
         check_dns();
         break;
@@ -329,12 +360,19 @@ static DWORD WINAPI run_dns_job(void *context)
         }
         break;
     case DNS_USE_QUAD9:
-        log_message(LOG_INFO, "Switching network adapters to Quad9 DNS over HTTPS:");
-        log_message(LOG_NOTICE, fix_dns() ? "DNS now uses Quad9 over HTTPS. Restart your "
-                                            "browser and apps."
-                                          : "Some adapters kept their DNS.");
+    case DNS_USE_CLOUDFLARE: {
+        const DnsProvider provider = job == DNS_USE_QUAD9 ? PROVIDER_QUAD9 : PROVIDER_CLOUDFLARE;
+        log_message(LOG_INFO, "Switching network adapters to %s DNS over HTTPS:",
+                    provider_name(provider));
+        if (use_dns(provider)) {
+            log_message(LOG_NOTICE, "DNS now uses %s over HTTPS. Restart your browser and apps.",
+                        provider_name(provider));
+        } else {
+            log_message(LOG_NOTICE, "Some adapters kept their DNS.");
+        }
         check_dns();
         break;
+    }
     case DNS_RESTORE:
         log_message(LOG_INFO, "Switching network adapters back to the network's DNS:");
         log_message(LOG_NOTICE, restore_dns() ? "DNS uses the network's servers again."
@@ -404,6 +442,8 @@ static HMENU build_menu(void)
 
     const UINT dns_flags = InterlockedCompareExchange(&dns_busy, 0, 0) ? MF_GRAYED : 0;
     AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_QUAD9, L"Use Quad9 DNS over HTTPS");
+    AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CLOUDFLARE,
+                L"Use Cloudflare DNS over HTTPS");
     AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_RESTORE, L"Use the network's DNS");
     AppendMenuW(dns, MF_SEPARATOR, 0, NULL);
     AppendMenuW(dns, MF_STRING | dns_flags, CMD_DNS_CHECK, L"Check DNS for blocked sites");
@@ -475,10 +515,10 @@ static void run_command(UINT command)
         toggle_pause();
         break;
     case CMD_OPEN:
-        show_main_window(TAB_COUNT);
+        open_window(TAB_COUNT);
         break;
     case CMD_SHOW_LOG:
-        show_main_window(TAB_LOG);
+        open_window(TAB_LOG);
         break;
     case CMD_BLOCK_QUIC:
         options.block_quic = !options.block_quic;
@@ -494,6 +534,9 @@ static void run_command(UINT command)
         break;
     case CMD_DNS_QUAD9:
         start_dns_job(DNS_USE_QUAD9);
+        break;
+    case CMD_DNS_CLOUDFLARE:
+        start_dns_job(DNS_USE_CLOUDFLARE);
         break;
     case CMD_DNS_RESTORE:
         start_dns_job(DNS_RESTORE);
@@ -530,7 +573,7 @@ static LRESULT CALLBACK tray_window_proc(HWND hwnd, UINT message, WPARAM wparam,
             break;
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            show_main_window(TAB_COUNT);
+            open_window(TAB_COUNT);
             break;
         }
         return 0;
@@ -542,6 +585,7 @@ static LRESULT CALLBACK tray_window_proc(HWND hwnd, UINT message, WPARAM wparam,
         refresh_window();
         return 0;
     case WM_DNS_DONE:
+        adapters_read = 0;
         refresh_window();
         return 0;
     case WM_COMMAND:
@@ -618,7 +662,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
         start_dns_job(DNS_STARTUP_CHECK);
         SetTimer(window, STATUS_TIMER, STATUS_INTERVAL_MS, NULL);
         if (!wcsstr(command_line, L"--background")) {
-            show_main_window(TAB_STATUS);
+            open_window(TAB_STATUS);
         }
 
         MSG message;

@@ -48,7 +48,16 @@ static bool parse_ttl(const char *text, uint8_t *ttl)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--fix-dns") == 0) {
-        return fix_dns() ? 0 : 1;
+        return use_dns(PROVIDER_QUAD9) ? 0 : 1;
+    }
+    if (argc == 2 && strncmp(argv[1], "--fix-dns=", 10) == 0) {
+        for (int provider = 0; provider < PROVIDER_COUNT; ++provider) {
+            if (_stricmp(argv[1] + 10, provider_name((DnsProvider)provider)) == 0) {
+                return use_dns((DnsProvider)provider) ? 0 : 1;
+            }
+        }
+        fputs("Use --fix-dns=quad9 or --fix-dns=cloudflare.\n", stderr);
+        return 2;
     }
     if (argc == 2 && strcmp(argv[1], "--restore-dns") == 0) {
         return restore_dns() ? 0 : 1;
@@ -56,7 +65,7 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         puts("Usage: nopeDPI [run] [--method=NAME] [--ttl=N] [--no-udp-decoys]\n"
              "               [--allow-quic]\n"
-             "       nopeDPI --fix-dns | --restore-dns\n"
+             "       nopeDPI --fix-dns[=quad9|cloudflare] | --restore-dns\n"
              "       nopeDPI --help\n"
              "  --method=NAME    use one method for every site instead of learning:\n"
              "                   split, ttl, fake, disorder, or record\n"
@@ -65,7 +74,8 @@ int main(int argc, char **argv)
              "  --no-udp-decoys  do not send junk before voice and WebRTC calls\n"
              "  --allow-quic     keep QUIC (HTTP/3 over UDP 443) instead of blocking it\n"
              "  --fix-dns        switch connected adapters to Quad9 DNS over HTTPS,\n"
-             "                   which nopeDPI offers when DNS answers look faked\n"
+             "                   which nopeDPI offers when DNS answers look faked;\n"
+             "                   add =cloudflare for Cloudflare DNS over HTTPS\n"
              "  --restore-dns    go back to the DNS servers the network assigns");
         return 0;
     }
