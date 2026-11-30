@@ -224,8 +224,8 @@ static const wchar_t *const method_column_tips[METHOD_COLUMNS] = {
     L"The usual time from asking a site to connect to its first answer (the median of the "
     L"latest 32). It includes the distance to each site's server, so compare methods on "
     L"the same site rather than here.",
-    L"What nopeDPI sends per connection on top of the app's own data. A few hundred bytes is "
-    L"tiny next to a web page."};
+    L"What nopeDPI sends per connection on top of the app's own data. Even a few kilobytes "
+    L"is tiny next to a web page."};
 static const unsigned method_numbers = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4;
 static const int method_column_widths[METHOD_COLUMNS - 1] = {170, 70, 70, 70, 95};
 

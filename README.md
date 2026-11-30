@@ -56,8 +56,8 @@ that in `learned.txt`. If even the strongest fails, it starts over.
 | Two records | Repackages the first message for censors that reassemble pieces |
 
 Sites known to need more than a split are listed in `presets.txt`, so they
-work on the first try. No method makes a connection wait, and each adds at
-most a few hundred bytes per connection.
+work on the first try. No method makes a connection wait. Split adds about
+40 bytes per connection, and the decoys a few kilobytes at most.
 
 ## If a site still does not open
 
