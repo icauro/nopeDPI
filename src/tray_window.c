@@ -94,6 +94,16 @@ static size_t shown_site_count;
 static unsigned long shown_site_changes = (unsigned long)-1;
 static unsigned long shown_stats_changes = (unsigned long)-1;
 static unsigned long shown_method_changes = (unsigned long)-1;
+
+// How each table is sorted. A first click on a column sorts counts and notes
+// from the most, and text from A; a second click reverses it.
+static int site_sort_column;
+static bool site_sort_descending;
+static int method_sort_column;
+static bool method_sort_descending;
+static MethodStats shown_methods[METHOD_COUNT];
+static Method method_rows[METHOD_COUNT] = {METHOD_SPLIT, METHOD_TTL, METHOD_FAKE,
+                                           METHOD_DISORDER, METHOD_RECORD};
 static bool methods_fixed; // Every site uses one method, so the list does not apply.
 
 // Every control on the pages, for setting fonts.
@@ -283,6 +293,21 @@ static void place_header_tips(HWND table, int columns)
         if (Header_GetItemRect(header, column, &tool.rect)) {
             SendMessageW(tips, TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
         }
+    }
+}
+
+// Shows the sort arrow on one column title.
+static void show_sort_arrow(HWND table, int columns, int sorted, bool descending)
+{
+    HWND header = ListView_GetHeader(table);
+    for (int column = 0; column < columns; ++column) {
+        HDITEMW item = {.mask = HDI_FORMAT};
+        Header_GetItem(header, column, &item);
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (column == sorted) {
+            item.fmt |= descending ? HDF_SORTDOWN : HDF_SORTUP;
+        }
+        Header_SetItem(header, column, &item);
     }
 }
 
@@ -493,8 +518,7 @@ static bool create_controls(void)
             L"strongest. Each site starts with the lightest and moves to a stronger one only "
             L"when it keeps getting blocked. These counts start when nopeDPI starts.");
     method_table = add_table(TAB_STATUS, ID_METHOD_TABLE, method_column_names,
-                             method_column_tips, METHOD_COLUMNS, method_numbers,
-                             LVS_NOSORTHEADER);
+                             method_column_tips, METHOD_COLUMNS, method_numbers, 0);
     for (int method = 0; method < METHOD_COUNT; ++method) {
         LVITEMW item = {.mask = LVIF_TEXT, .iItem = method,
                         .pszText = (wchar_t *)method_labels[method]};
@@ -564,6 +588,8 @@ static bool create_controls(void)
         L"every site.";
     add_tip(site_method_label, site_method_tip);
     add_tip(site_method_list, site_method_tip);
+    show_sort_arrow(site_list, SITE_COLUMNS, site_sort_column, site_sort_descending);
+    show_sort_arrow(method_table, METHOD_COLUMNS, method_sort_column, method_sort_descending);
     forget_button = add_button(TAB_SITES, L"Reset site", ID_FORGET);
     add_tip(forget_button, L"Forget what nopeDPI learned for this site and go back to its "
                            L"built-in method or a split.\n"
@@ -600,9 +626,122 @@ static void update_site_controls(void)
     }
 }
 
-static int compare_rows(const void *a, const void *b)
+// Sorts by the clicked column, or reverses the order when it is sorted already.
+static void sort_by(int *sorted, bool *descending, int column, unsigned most_first)
 {
-    return strcmp(((const SiteRow *)a)->site.name, ((const SiteRow *)b)->site.name);
+    if (*sorted == column) {
+        *descending = !*descending;
+    } else {
+        *sorted = column;
+        *descending = (most_first & 1u << column) != 0;
+    }
+}
+
+static int compare_numbers(unsigned long long a, unsigned long long b)
+{
+    return (a > b) - (a < b);
+}
+
+static const wchar_t *site_source(const SiteRow *entry)
+{
+    return !entry->listed ? L"Default" : entry->site.learned ? L"Learned" : L"Built-in";
+}
+
+static bool site_cell_empty(const SiteRow *entry, int column)
+{
+    switch (column) {
+    case 3:
+    case 4:
+        return !entry->stats.handshakes;
+    case 5:
+        return !entry->stats.answered;
+    case 6:
+        return !entry->site.exhausted;
+    default:
+        return false;
+    }
+}
+
+static int compare_site_cells(const SiteRow *a, const SiteRow *b, int column)
+{
+    switch (column) {
+    case 1:
+        return compare_numbers(a->site.method, b->site.method);
+    case 2:
+        return wcscmp(site_source(a), site_source(b));
+    case 3:
+        return compare_numbers(a->stats.handshakes, b->stats.handshakes);
+    case 4:
+        return compare_numbers(a->stats.blocked, b->stats.blocked);
+    case 5:
+        return compare_numbers(a->stats.typical_ms, b->stats.typical_ms);
+    case 6:
+        return 0; // Every note that is not empty says the same.
+    default:
+        return strcmp(a->site.name, b->site.name);
+    }
+}
+
+// Empty cells go last either way, and rows that tie go by name.
+static int compare_rows(const void *first, const void *second)
+{
+    const SiteRow *a = first;
+    const SiteRow *b = second;
+    const bool a_empty = site_cell_empty(a, site_sort_column);
+    if (a_empty != site_cell_empty(b, site_sort_column)) {
+        return a_empty ? 1 : -1;
+    }
+    int order = compare_site_cells(a, b, site_sort_column);
+    if (site_sort_descending) {
+        order = -order;
+    }
+    return order ? order : strcmp(a->site.name, b->site.name);
+}
+
+static unsigned long long average_extra_bytes(const MethodStats *stats)
+{
+    return stats->handshakes ? stats->extra_bytes / stats->handshakes : 0;
+}
+
+static bool method_cell_empty(const MethodStats *stats, int column)
+{
+    return (column == 4 && !stats->answered) || (column == 5 && !stats->handshakes);
+}
+
+static int compare_method_cells(Method a, Method b, int column)
+{
+    const MethodStats *x = &shown_methods[a];
+    const MethodStats *y = &shown_methods[b];
+    switch (column) {
+    case 1:
+        return compare_numbers(x->handshakes, y->handshakes);
+    case 2:
+        return compare_numbers(x->answered, y->answered);
+    case 3:
+        return compare_numbers(x->blocked, y->blocked);
+    case 4:
+        return compare_numbers(x->typical_ms, y->typical_ms);
+    case 5:
+        return compare_numbers(average_extra_bytes(x), average_extra_bytes(y));
+    default:
+        return compare_numbers(a, b); // From lightest to strongest.
+    }
+}
+
+// Empty cells go last either way, and methods that tie go lightest first.
+static int compare_methods(const void *first, const void *second)
+{
+    const Method a = *(const Method *)first;
+    const Method b = *(const Method *)second;
+    const bool a_empty = method_cell_empty(&shown_methods[a], method_sort_column);
+    if (a_empty != method_cell_empty(&shown_methods[b], method_sort_column)) {
+        return a_empty ? 1 : -1;
+    }
+    int order = compare_method_cells(a, b, method_sort_column);
+    if (method_sort_descending) {
+        order = -order;
+    }
+    return order ? order : compare_numbers(a, b);
 }
 
 // Changes a cell only when its text differs, so the table does not flicker.
@@ -663,13 +802,8 @@ static void fill_site_row(int row, const SiteRow *entry)
 {
     const SiteInfo *info = &entry->site;
     set_cell(site_list, row, 1, method_labels[info->method]);
-    wchar_t text[96];
-    if (!entry->listed) {
-        wcscpy(text, L"Default");
-    } else {
-        wcscpy(text, info->learned ? L"Learned" : L"Built-in");
-    }
-    set_cell(site_list, row, 2, text);
+    set_cell(site_list, row, 2, site_source(entry));
+    wchar_t text[32];
     const SiteStats *stats = &entry->stats;
     if (stats->handshakes) {
         format_count(stats->handshakes, text);
@@ -801,21 +935,22 @@ static void update_method_table(void)
         return;
     }
     shown_method_changes = changes;
-    MethodStats stats[METHOD_COUNT];
-    describe_methods(stats);
-    for (int method = 0; method < METHOD_COUNT; ++method) {
-        const MethodStats *counts = &stats[method];
+    describe_methods(shown_methods);
+    qsort(method_rows, METHOD_COUNT, sizeof method_rows[0], compare_methods);
+    for (int row = 0; row < METHOD_COUNT; ++row) {
+        const MethodStats *counts = &shown_methods[method_rows[row]];
         wchar_t text[64];
+        set_cell(method_table, row, 0, method_labels[method_rows[row]]);
         format_count(counts->handshakes, text);
-        set_cell(method_table, method, 1, text);
+        set_cell(method_table, row, 1, text);
         format_count(counts->answered, text);
-        set_cell(method_table, method, 2, text);
+        set_cell(method_table, row, 2, text);
         format_count(counts->blocked, text);
-        set_cell(method_table, method, 3, text);
+        set_cell(method_table, row, 3, text);
         format_time(counts->answered, counts->typical_ms, text);
-        set_cell(method_table, method, 4, text);
+        set_cell(method_table, row, 4, text);
         format_extra(counts, text);
-        set_cell(method_table, method, 5, text);
+        set_cell(method_table, row, 5, text);
     }
 }
 
@@ -936,13 +1071,28 @@ static LRESULT CALLBACK main_window_proc(HWND hwnd, UINT message, WPARAM wparam,
             NMLVGETINFOTIPW *tip = (NMLVGETINFOTIPW *)lparam;
             if (header->hwndFrom == method_table && tip->iItem >= 0 &&
                 tip->iItem < METHOD_COUNT) {
+                const Method method = method_rows[tip->iItem];
                 swprintf(tip->pszText, (size_t)tip->cchTextMax, L"%ls: %ls",
-                         method_labels[tip->iItem], method_tips[tip->iItem]);
+                         method_labels[method], method_tips[method]);
             } else if (header->hwndFrom == site_list && tip->iItem >= 0 &&
                        (size_t)tip->iItem < shown_site_count) {
                 describe_site_row(&shown_sites[tip->iItem], tip->pszText,
                                   (size_t)tip->cchTextMax);
             }
+        } else if (header->code == LVN_COLUMNCLICK && header->hwndFrom == site_list) {
+            const NMLISTVIEW *click = (const NMLISTVIEW *)lparam;
+            sort_by(&site_sort_column, &site_sort_descending, click->iSubItem,
+                    site_numbers | 1u << 6);
+            show_sort_arrow(site_list, SITE_COLUMNS, site_sort_column, site_sort_descending);
+            load_site_list();
+        } else if (header->code == LVN_COLUMNCLICK && header->hwndFrom == method_table) {
+            const NMLISTVIEW *click = (const NMLISTVIEW *)lparam;
+            sort_by(&method_sort_column, &method_sort_descending, click->iSubItem,
+                    method_numbers | 1u << 5);
+            show_sort_arrow(method_table, METHOD_COLUMNS, method_sort_column,
+                            method_sort_descending);
+            shown_method_changes = (unsigned long)-1;
+            update_method_table();
         } else if (header->hwndFrom == site_list && header->code == LVN_ITEMCHANGED) {
             const NMLISTVIEW *change = (const NMLISTVIEW *)lparam;
             if ((change->uChanged & LVIF_STATE) &&
