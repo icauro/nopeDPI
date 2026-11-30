@@ -11,7 +11,7 @@ the same data.
 
 ## Get started
 
-1. Download the zip from the Releases page and
+1. Download the zip from the [Releases page](https://github.com/icauro/nopeDPI/releases) and
    [check it](#check-your-download), or [build nopeDPI](#build-it-yourself).
    Extract it to a folder and keep its files together.
 2. Double-click `nopeDPI.exe` and accept the Windows permission prompt.
@@ -96,7 +96,7 @@ provenance. With the [GitHub CLI](https://cli.github.com) installed, check
 that a zip came from that workflow:
 
 ```powershell
-gh attestation verify nopeDPI-v1.0.0-win64.zip --repo OWNER/nopeDPI
+gh attestation verify nopeDPI-v1.0.0-win64.zip --repo icauro/nopeDPI
 ```
 
 Without it, compare the zip's hash with `SHA256SUMS.txt` on the release

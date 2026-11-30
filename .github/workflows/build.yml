@@ -1,7 +1,7 @@
 # Builds and tests every push and pull request. A pushed tag such as v1.0.0
 # also publishes a GitHub Release whose files come only from this workflow,
 # with signed build provenance anyone can check:
-#   gh attestation verify nopeDPI-v1.0.0-win64.zip --repo OWNER/REPO
+#   gh attestation verify nopeDPI-v1.0.0-win64.zip --repo icauro/nopeDPI
 name: Build
 
 on:
