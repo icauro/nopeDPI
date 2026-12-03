@@ -254,11 +254,15 @@ static void open_window(Tab tab)
     refresh_window();
 }
 
-// Brings the icon, its tooltip and the window up to date.
+// Brings the icon, its tooltip and the window up to date. The icon is added
+// again when it is missing, as when nopeDPI started at sign-in before the
+// notification area was ready, so the status timer retries every second.
 static void update_tray_icon(void)
 {
     NOTIFYICONDATAW data = icon_data(NIF_ICON | NIF_TIP | NIF_SHOWTIP);
-    Shell_NotifyIconW(NIM_MODIFY, &data);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &data)) {
+        add_tray_icon();
+    }
     refresh_window();
 }
 
@@ -628,7 +632,15 @@ static bool create_tray_window(HINSTANCE instance)
     // TaskbarCreated broadcast.
     window = CreateWindowExW(0, window_class, L"nopeDPI", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL,
                              instance, NULL);
-    return window != NULL;
+    if (!window) {
+        return false;
+    }
+    // nopeDPI runs as administrator, so Windows blocks Explorer's broadcast
+    // unless this window accepts it.
+    if (taskbar_created) {
+        ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, NULL);
+    }
+    return true;
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, int show)
